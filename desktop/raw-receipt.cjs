@@ -66,7 +66,8 @@ function formatRawReceipt(snapshot) {
   if (snapshot.payment) lines.push(...pair(snapshot.payment.label, snapshot.payment.value, width));
   lines.push(divider, ...center(snapshot.warning, width), ...center(snapshot.footer, width));
   if (lines.some((line) => line.length > width)) throw new Error("Linha do comprovante excede a largura do papel.");
-  const data = Buffer.from(`${lines.join("\r\n")}\r\n\r\n\r\n`, "ascii");
+  // Leave the final lines past the MP-5100 print head and tear bar.
+  const data = Buffer.from(`${lines.join("\r\n")}${"\r\n".repeat(12)}`, "ascii");
   if (data.length > 64_000) throw new Error("Comprovante longo demais para impressao direta.");
   return data;
 }

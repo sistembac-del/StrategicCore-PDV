@@ -28,6 +28,7 @@ describe("raw thermal receipt", () => {
     assert.ok(lines.some((line) => line.includes("Pagamento: Pix")));
     assert.ok(lines.some((line) => line.includes("CoreFlow PDV")));
     assert.ok(lines.every((line) => line.length <= 40));
+    assert.match(formatRawReceipt(receipt).toString("ascii"), /CoreFlow PDV(?:\r\n){12}$/);
   });
 
   it("fits 58 mm and strips unsupported control characters", () => {
