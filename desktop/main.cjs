@@ -3,7 +3,7 @@ const { app, BrowserWindow, ipcMain, shell } = require("electron");
 const { APP_ORIGIN, isTrustedAppUrl, selectPrinter } = require("./printing.cjs");
 const { buildReceiptDocument, getReceiptPageSize } = require("./receipt-document.cjs");
 const { formatRawReceipt } = require("./raw-receipt.cjs");
-const { sendRawPrint } = require("./raw-printer.cjs");
+const { sendRawPrint, stopRawPrinter, warmRawPrinter } = require("./raw-printer.cjs");
 
 const APP_URL = `${APP_ORIGIN}/`;
 let mainWindow;
@@ -129,6 +129,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  void warmRawPrinter().catch(() => {});
   ipcMain.handle("receipt:list-printers", async (event) => {
     if (!trustedSender(event)) throw new Error("Origem nao autorizada.");
     const printers = await event.sender.getPrintersAsync();
@@ -154,3 +155,5 @@ app.whenReady().then(() => {
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
+
+app.on("before-quit", stopRawPrinter);

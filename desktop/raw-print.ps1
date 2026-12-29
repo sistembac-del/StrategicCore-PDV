@@ -1,10 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 try {
-    $job = [Console]::In.ReadToEnd() | ConvertFrom-Json
-    $bytes = [Convert]::FromBase64String([string]$job.bytes)
-
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -47,9 +45,22 @@ public static class CoreFlowRawPrinter {
     }
 }
 '@
-
-    [CoreFlowRawPrinter]::Send([string]$job.printerName, $bytes)
+    [Console]::Out.WriteLine('{"type":"ready"}')
 } catch {
-    [Console]::Error.WriteLine($_.Exception.Message)
+    [Console]::Out.WriteLine((@{ type = 'error'; error = $_.Exception.Message } | ConvertTo-Json -Compress))
     exit 1
+}
+
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $id = 0
+    try {
+        $job = $line | ConvertFrom-Json
+        $id = [int]$job.id
+        $bytes = [Convert]::FromBase64String([string]$job.bytes)
+        [CoreFlowRawPrinter]::Send([string]$job.printerName, $bytes)
+        [Console]::Out.WriteLine((@{ id = $id; ok = $true } | ConvertTo-Json -Compress))
+    } catch {
+        [Console]::Out.WriteLine((@{ id = $id; ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress))
+    }
 }
