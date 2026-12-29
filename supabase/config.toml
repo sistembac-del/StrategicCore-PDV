@@ -21,16 +21,34 @@ verify_jwt = true
 [functions.core-admin-create-retailer]
 verify_jwt = true
 
+[functions.core-admin-company]
+verify_jwt = true
+
 [functions.core-admin-create-user]
 verify_jwt = true
 
+[functions.core-admin-list-users]
+verify_jwt = true
+
 [functions.core-admin-update-access]
+verify_jwt = true
+
+[functions.core-admin-accountants]
 verify_jwt = true
 
 [functions.core-admin-upsert-domain]
 verify_jwt = true
 
 [functions.fiscal-settings]
+verify_jwt = true
+
+[functions.focus-credentials]
+verify_jwt = true
+
+[functions.focus-received-notes]
+verify_jwt = true
+
+[functions.fiscal-certificate-upload]
 verify_jwt = true
 
 [functions.company-create-user]

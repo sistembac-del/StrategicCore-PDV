@@ -1,17 +1,51 @@
 {
   "name": "coreflow-pdv",
   "version": "0.1.0",
+  "description": "CoreFlow PDV desktop para Windows",
+  "author": "Strategic Core Systems",
   "private": true,
   "type": "module",
+  "main": "desktop/main.cjs",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "tsc && vite build",
-    "preview": "vite preview --host 0.0.0.0"
+    "preview": "vite preview --host 0.0.0.0",
+    "test": "vitest run",
+    "test:desktop": "node --test desktop/*.node.cjs",
+    "desktop": "electron .",
+    "desktop:dist": "electron-builder --win nsis"
+  },
+  "build": {
+    "appId": "systems.strategiccore.coreflow",
+    "productName": "CoreFlow PDV",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "desktop/**",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "desktop/icon.ico",
+      "signExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.102.0",
     "lucide-react": "^0.468.0",
-    "pdfjs-dist": "^5.7.284",
+    "pdfjs-dist": "^6.2.108",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
@@ -19,9 +53,13 @@
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "png-to-ico": "^3.0.2",
     "supabase": "^2.98.2",
     "typescript": "^5.7.2",
     "vite": "^6.0.7",
+    "vitest": "^4.1.11",
     "wrangler": "^4.14.4"
   }
 }

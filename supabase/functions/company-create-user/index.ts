@@ -1,5 +1,5 @@
 import { handleOptions, jsonResponse } from "../_shared/cors.ts";
-import { assertCompanyCanCreateUser, assertCompanyRole, createServiceClient, getAuthenticatedUser } from "../_shared/supabase.ts";
+import { assertCompanyCanCreateUser, assertCompanyRole, createServiceClient, getAuthenticatedUser, getCompanyDeniedActions } from "../_shared/supabase.ts";
 import { normalizeEmail } from "../_shared/admin.ts";
 
 Deno.serve(async (request) => {
@@ -21,8 +21,9 @@ Deno.serve(async (request) => {
       return jsonResponse({ error: "Perfil inválido." }, 400);
     }
 
-    await assertCompanyRole(service, user.id, empresaId, ["admin"]);
+    await assertCompanyRole(service, user.id, empresaId, ["admin"], "users");
     await assertCompanyCanCreateUser(service, empresaId);
+    const inheritedRestrictions = await getCompanyDeniedActions(service, user.id, empresaId);
 
     const { data: userData, error: userError } = await service.auth.admin.createUser({
       email,
@@ -40,7 +41,8 @@ Deno.serve(async (request) => {
         user_id: userData.user.id,
         empresa_id: empresaId,
         perfil,
-        ativo: true
+        ativo: true,
+        permissoes_negadas: inheritedRestrictions
       })
       .select()
       .single();

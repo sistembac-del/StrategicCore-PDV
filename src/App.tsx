@@ -13,6 +13,7 @@
   FileBadge,
   FileDown,
   FileText,
+  FileUp,
   Filter,
   Gauge,
   KeyRound,
@@ -21,10 +22,12 @@
   LogOut,
   Menu,
   Package,
+  Pencil,
   Printer,
   ReceiptText,
   RefreshCcw,
   Search,
+  Save,
   Settings,
   ShieldCheck,
   ShoppingCart,
@@ -38,7 +41,17 @@
   X
 } from "lucide-react";
 import type { ReactNode } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { FocusReceivedNotesBrowser } from "./components/FocusReceivedNotesBrowser";
+import { createSaleAttemptTracker } from "./lib/saleAttempt";
+import { printReceipt, type DesktopPrinter } from "./lib/desktopPrint";
+import {
+  defaultReceiptPrintSettings,
+  readReceiptPrintSettings,
+  saveReceiptPrintSettings,
+  type ReceiptPrintSettings
+} from "./lib/receiptPrint";
 import {
   createCompanyForCurrentUser,
   createRetailerAccount,
@@ -47,6 +60,7 @@ import {
   createRemoteProducts,
   createRemoteCustomer,
   createRemoteStockMovement,
+  correctRemoteSaleItemFiscal,
   createCompanyUser,
   cancelRemoteSale,
   finalizeRemoteSale,
@@ -56,22 +70,34 @@ import {
   loadRemoteStockMovements,
   loadFiscalApiStatus,
   loadCompanyUsers,
+  loadCoreAdminAccounts,
+  loadCompanyForCoreAdmin,
   loadFiscalSettings,
   loadGeneralSettings,
   loadSuperAdminDashboard,
   resolveCompanyDomain,
+  simulateFiscalOutputRule,
   saveFiscalSettings,
+  saveFocusHomologationToken,
+  saveFocusReceivedToken,
+  uploadFiscalCertificate,
   saveGeneralSettings,
   settleRemoteSaleStock,
   updateAccessFromCoreAdmin,
   updateCompanyProfile,
   updateCompanyLicense,
+  updateCompanyFromCoreAdmin,
   updateCompanyUser,
   updateRemoteProductPricing,
+  updateRemoteProduct,
+  updateRemoteProductFiscalOutput,
   setRemoteProductActive,
   type SuperAdminCompanySummary,
+  type CoreAdminCompanyDetails,
   type SuperAdminProfile,
   type SuperAdminUserLink,
+  type CoreAdminAccountsPage,
+  type AccountantCompany,
   type SaaSPlan,
   type BillingInvoice,
   type CompanyContext,
@@ -83,10 +109,29 @@ import {
   type FiscalApiStatus,
   type GeneralSettings,
   type ProductInput,
+  type ProductEditInput,
   type SaleRecord,
+  type SaleItemRecord,
   type StockMovement
 } from "./lib/coreflowRepository";
-import { invokeFiscalFunction, isSupabaseConfigured, supabase } from "./lib/supabase";
+import { canAccessModule, canEdit, editBlockReason, editableAreas, roleCanEdit, rolePermissions } from "./lib/accessControl";
+import { calculateSaleTotals } from "./lib/saleRules";
+import { FiscalEmissionModule } from "./components/FiscalEmissionModule";
+import { ProductFiscalFields } from "./components/ProductFiscalFields";
+import { FiscalOutputProducts } from "./components/FiscalOutputProducts";
+import { FiscalRulesWorkbench } from "./components/FiscalRulesWorkbench";
+import { AccountantPortal } from "./components/AccountantPortal";
+import { CoreAdminAccountants } from "./components/CoreAdminAccountants";
+import { fiscalOutputIssues, type FiscalOutputForm } from "./lib/fiscalOutput";
+import { emptyFiscalFields } from "./lib/fiscalCatalog";
+import { fiscalSetupIssues, saleFiscalIssues, type FiscalEmissionResult } from "./lib/fiscalEmission";
+import {
+  invokeFiscalFunction,
+  isDemoModeEnabled,
+  isPublicSignupEnabled,
+  isSupabaseConfigured,
+  supabase
+} from "./lib/supabase";
 import type { CartItem, FiscalDocument, FiscalStatus, ModuleId, NavItem, PaymentMethod, Product } from "./types";
 
 const navItems: NavItem[] = [
@@ -96,7 +141,7 @@ const navItems: NavItem[] = [
   { id: "produtos", label: "Entrada de Notas", icon: Package },
   { id: "estoque", label: "Estoque", icon: Boxes },
   { id: "clientes", label: "Clientes", icon: Users },
-  { id: "nfce", label: "Cupons NFC-e", icon: ReceiptText },
+  { id: "nfce", label: "Emissão de Notas", icon: FileBadge },
   { id: "relatorios", label: "Relatórios", icon: BarChart3 },
   { id: "fiscal", label: "Configurações Fiscais", icon: ShieldCheck },
   { id: "empresa", label: "Empresa", icon: Building2 },
@@ -105,14 +150,6 @@ const navItems: NavItem[] = [
 ];
 
 const superAdminNavItem: NavItem = { id: "superadmin", label: "Core Admin", icon: ShieldCheck };
-
-const rolePermissions: Record<string, ModuleId[]> = {
-  admin: ["dashboard", "pdv", "vendas", "produtos", "estoque", "clientes", "nfce", "relatorios", "fiscal", "empresa", "usuarios", "gerais"],
-  gerente: ["dashboard", "pdv", "vendas", "produtos", "estoque", "clientes", "nfce", "relatorios"],
-  operador: ["pdv", "vendas", "nfce"],
-  estoquista: ["dashboard", "produtos", "estoque"],
-  visualizador: ["dashboard", "vendas", "produtos", "estoque", "clientes", "nfce", "relatorios"]
-};
 
 const roleLabels: Record<string, string> = {
   admin: "Admin",
@@ -124,20 +161,6 @@ const roleLabels: Record<string, string> = {
 
 const roleOrder = ["admin", "gerente", "operador", "estoquista", "visualizador"];
 
-function canAccessModule(profile: string | undefined, moduleId: ModuleId, isSuperAdmin: boolean) {
-  if (isSuperAdmin && moduleId === "superadmin") return true;
-  if (isSuperAdmin && !profile) return moduleId === "superadmin";
-  return rolePermissions[profile ?? "visualizador"]?.includes(moduleId) ?? false;
-}
-
-function canEdit(profile: string | undefined, area: "sales" | "products" | "stock" | "customers" | "fiscal" | "users") {
-  if (profile === "admin") return true;
-  if (profile === "gerente") return ["sales", "products", "stock", "customers"].includes(area);
-  if (profile === "operador") return area === "sales";
-  if (profile === "estoquista") return ["products", "stock"].includes(area);
-  return false;
-}
-
 function licenseBlockMessage(company?: CompanyContext | null) {
   const license = company?.license;
   if (!license) return "Empresa sem licença SaaS configurada.";
@@ -145,6 +168,10 @@ function licenseBlockMessage(company?: CompanyContext | null) {
     if (license.status === "bloqueado") return license.bloqueioMotivo || "Licença bloqueada pelo Core Admin.";
     if (license.status === "vencido") return "Licença vencida. Regularize o plano para liberar a operação.";
     if (license.status === "cancelado") return "Licença cancelada.";
+    if (license.status === "teste" && license.fimTeste) {
+      const [year, month, day] = license.fimTeste.split("-");
+      return `Período de teste encerrado em ${day}/${month}/${year}. Solicite a renovação ao Core Admin.`;
+    }
     return "Licença fora do período ativo.";
   }
   return "";
@@ -398,6 +425,7 @@ type StockXmlImport = {
   items: StockXmlItem[];
   errors: string[];
   chaveAcesso?: string;
+  destinatarioCnpj?: string;
   numero?: string;
   emitente?: string;
   total?: number;
@@ -569,11 +597,14 @@ function parseStockXml(text: string): StockXmlImport {
   });
 
   const chaveAcesso = xml.getElementsByTagNameNS("*", "infNFe")[0]?.getAttribute("Id")?.replace(/^NFe/i, "") || undefined;
+  const dest = xml.getElementsByTagNameNS("*", "dest")[0] ?? xml.getElementsByTagName("dest")[0];
+  const destinatarioCnpj = dest ? getXmlText(dest, "CNPJ") : undefined;
   const totalXml = getXmlText(xml, "vNF");
   return {
     items,
     errors,
     chaveAcesso,
+    destinatarioCnpj,
     numero: getXmlText(xml, "nNF") || undefined,
     emitente: getXmlText(xml, "xNome") || undefined,
     total: totalXml ? parseXmlNumber(totalXml) : undefined
@@ -725,7 +756,7 @@ function parseProductsCsv(text: string): CsvProductImport {
     const descricao = getCell(row, "descricao");
     const precoVenda = parseCsvNumber(getCell(row, "precoVenda"), NaN);
     const ncm = getCell(row, "ncm");
-    const cfop = getCell(row, "cfop") || "5102";
+    const cfop = getCell(row, "cfop");
 
     if (!codigo || !descricao || !Number.isFinite(precoVenda) || precoVenda <= 0 || !ncm) {
       errors.push(`Linha ${line}: código, descrição, preço de venda e NCM são obrigatórios.`);
@@ -746,8 +777,8 @@ function parseProductsCsv(text: string): CsvProductImport {
       ncm,
       cest: getCell(row, "cest"),
       cfop,
-      origem: getCell(row, "origem") || "0",
-      csosn: getCell(row, "csosn") || "102",
+      origem: getCell(row, "origem"),
+      csosn: getCell(row, "csosn"),
       cst: getCell(row, "cst"),
       aliquotaIcms: getCell(row, "aliquotaIcms") ? parseCsvNumber(getCell(row, "aliquotaIcms")) : undefined,
       unidadeComercialFiscal: getCell(row, "unidadeComercialFiscal") || getCell(row, "unidade") || "UN"
@@ -759,11 +790,19 @@ function parseProductsCsv(text: string): CsvProductImport {
 
 export function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(() => {
+    const query = new URLSearchParams(window.location.search);
+    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    return query.get("type") === "recovery" || hash.get("type") === "recovery";
+  });
   const [activeModule, setActiveModule] = useState<ModuleId>("dashboard");
+  const [fiscalSettingsTab, setFiscalSettingsTab] = useState<"emissor" | "saida" | "regras">("emissor");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [products, setProducts] = useState<Product[]>(productsSeed);
-  const [documents, setDocuments] = useState<FiscalDocument[]>(documentsSeed);
+  const [products, setProducts] = useState<Product[]>(isDemoModeEnabled ? productsSeed : []);
+  const [editingProductId, setEditingProductId] = useState<string | null>(null);
+  const [stockEntryProductId, setStockEntryProductId] = useState<string | null>(null);
+  const [documents, setDocuments] = useState<FiscalDocument[]>(isDemoModeEnabled ? documentsSeed : []);
   const [sales, setSales] = useState<SaleRecord[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [stockMovements, setStockMovements] = useState<StockMovement[]>([]);
@@ -775,6 +814,8 @@ export function App() {
   const [domainContext, setDomainContext] = useState<DomainResolution | null>(null);
   const [domainResolved, setDomainResolved] = useState(false);
   const [superAdminProfile, setSuperAdminProfile] = useState<SuperAdminProfile | null>(null);
+  const [accountantCompanies, setAccountantCompanies] = useState<AccountantCompany[]>([]);
+  const [accountantAccount, setAccountantAccount] = useState(false);
   const [remoteMode, setRemoteMode] = useState(false);
   const [loadingRemote, setLoadingRemote] = useState(false);
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -784,15 +825,22 @@ export function App() {
   const [consumerCpf, setConsumerCpf] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
   const [receiptSale, setReceiptSale] = useState<SaleRecord | null>(null);
+  const [autoPrintReceipt, setAutoPrintReceipt] = useState(false);
+  const [receiptPrintSettings, setReceiptPrintSettings] = useState<ReceiptPrintSettings>(defaultReceiptPrintSettings);
   const [toast, setToast] = useState("");
+  const finalizingSale = useRef(false);
+  const saleAttempts = useRef(createSaleAttemptTracker());
+  const remoteLoadVersion = useRef(0);
+  const sessionVersion = useRef(0);
 
-  const subtotal = cart.reduce((sum, item) => sum + item.product.precoVenda * item.quantidade, 0);
-  const itemDiscounts = cart.reduce((sum, item) => sum + item.desconto, 0);
-  const discountTotal = Math.min(globalDiscount + itemDiscounts, subtotal);
-  const cartTotal = Math.max(subtotal - discountTotal, 0);
+  const { subtotal, discountTotal, total: cartTotal } = calculateSaleTotals(cart, globalDiscount);
   const allowNegativeStock = generalSettings?.permitirEstoqueNegativo ?? false;
   const decreaseStockOnSale = generalSettings?.baixaEstoqueAoFinalizar ?? true;
   const restoreStockOnCancel = generalSettings?.cancelamentoEstornaEstoque ?? true;
+
+  useEffect(() => {
+    setReceiptPrintSettings(readReceiptPrintSettings(companyContext?.empresaId ?? "demo"));
+  }, [companyContext?.empresaId]);
 
   const filteredProducts = useMemo(() => {
     const term = searchTerm.toLowerCase().trim();
@@ -833,12 +881,23 @@ export function App() {
     if (!domainResolved || !isSupabaseConfigured || !supabase) return;
 
     supabase.auth.getSession().then(({ data }) => {
-      if (data.session) {
+      if (data.session && !passwordRecoveryMode) {
         setIsAuthenticated(true);
         refreshRemoteData();
       }
     });
-  }, [domainResolved, domainContext?.empresaId]);
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((event) => {
+      if (event === "SIGNED_OUT") resetSessionData();
+      if (event === "PASSWORD_RECOVERY") {
+        resetSessionData();
+        setPasswordRecoveryMode(true);
+        setIsAuthenticated(false);
+      }
+    });
+
+    return () => authListener.subscription.unsubscribe();
+  }, [domainResolved, domainContext?.empresaId, passwordRecoveryMode]);
 
   useEffect(() => {
     if (!isAuthenticated) return;
@@ -856,12 +915,16 @@ export function App() {
   async function refreshRemoteData(preferredEmpresaId = domainContext?.empresaId) {
     if (!isSupabaseConfigured) return;
 
+    const version = ++remoteLoadVersion.current;
     setLoadingRemote(true);
     try {
       const data = await loadRemoteAppData(preferredEmpresaId);
+      if (version !== remoteLoadVersion.current) return;
       setRemoteMode(Boolean(data.company));
       setCompanyContext(data.company);
       setSuperAdminProfile(data.superAdmin);
+      setAccountantCompanies(data.accountantCompanies ?? []);
+      setAccountantAccount(Boolean(data.accountantAccount));
       if (data.company) {
         setProducts(data.products);
         setDocuments(data.documents);
@@ -874,6 +937,7 @@ export function App() {
           loadCompanyUsers(data.company.empresaId),
           loadFiscalApiStatus(data.company.empresaId).catch(() => null)
         ]);
+        if (version !== remoteLoadVersion.current) return;
         setCustomers(remoteCustomers);
         setStockMovements(remoteMovements);
         setFiscalSettings(remoteFiscalSettings);
@@ -888,9 +952,10 @@ export function App() {
         setCompanyUsers([]);
       }
     } catch (error) {
+      if (version !== remoteLoadVersion.current) return;
       setToast(error instanceof Error ? error.message : "Falha ao carregar dados do Supabase.");
     } finally {
-      setLoadingRemote(false);
+      if (version === remoteLoadVersion.current) setLoadingRemote(false);
     }
   }
 
@@ -898,19 +963,110 @@ export function App() {
     if (isSupabaseConfigured && supabase) {
       const { error } = await supabase.auth.signInWithPassword({ email, password });
       if (error) {
-        setToast(error.message);
+        const networkUnavailable = /failed to fetch|network|name_not_resolved/i.test(error.message);
+        setToast(
+          networkUnavailable
+            ? "O serviço de autenticação está temporariamente indisponível. Aguarde a reativação do Supabase e tente novamente."
+            : error.message
+        );
         return;
       }
       await refreshRemoteData();
+    } else if (!isDemoModeEnabled) {
+      setToast("O CoreFlow não está configurado para autenticação. Contate o administrador do sistema.");
+      return;
     }
     setIsAuthenticated(true);
   }
 
-  async function handleLogout() {
-    if (supabase) await supabase.auth.signOut();
+  async function handleRequestPasswordReset(email: string) {
+    if (!supabase || !isSupabaseConfigured) {
+      setToast("A recuperação de senha está indisponível porque a autenticação não foi configurada.");
+      return;
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail) {
+      setToast("Informe seu e-mail para recuperar a senha.");
+      return;
+    }
+
+    const redirectUrl = new URL(window.location.href);
+    redirectUrl.search = "?type=recovery";
+    redirectUrl.hash = "";
+    const { error } = await supabase.auth.resetPasswordForEmail(normalizedEmail, {
+      redirectTo: redirectUrl.toString()
+    });
+
+    if (error) {
+      setToast(error.message);
+      return;
+    }
+
+    setToast("Se o e-mail estiver cadastrado, você receberá o link para criar uma nova senha.");
+  }
+
+  async function handleUpdatePassword(password: string) {
+    if (!supabase) {
+      setToast("A autenticação não está configurada.");
+      return;
+    }
+
+    const { error } = await supabase.auth.updateUser({ password });
+    if (error) {
+      setToast(error.message);
+      return;
+    }
+
+    await supabase.auth.signOut();
+    window.history.replaceState({}, document.title, window.location.pathname);
+    setPasswordRecoveryMode(false);
     setIsAuthenticated(false);
+    setToast("Senha atualizada. Entre novamente com a nova senha.");
+  }
+
+  async function handleCancelPasswordReset() {
+    if (supabase) await supabase.auth.signOut();
+    window.history.replaceState({}, document.title, window.location.pathname);
+    setPasswordRecoveryMode(false);
+    setIsAuthenticated(false);
+    setToast("");
+  }
+
+  function resetSessionData() {
+    sessionVersion.current += 1;
+    remoteLoadVersion.current += 1;
+    saleAttempts.current = createSaleAttemptTracker();
+    setIsAuthenticated(false);
+    setRemoteMode(false);
+    setLoadingRemote(false);
     setCompanyContext(null);
     setSuperAdminProfile(null);
+    setAccountantCompanies([]);
+    setAccountantAccount(false);
+    setProducts([]);
+    setDocuments([]);
+    setSales([]);
+    setCustomers([]);
+    setStockMovements([]);
+    setFiscalSettings(null);
+    setFiscalApiStatus(null);
+    setGeneralSettings(null);
+    setCompanyUsers([]);
+    setCart([]);
+    setReceiptSale(null);
+    setAutoPrintReceipt(false);
+    setConsumerCpf("");
+    setGlobalDiscount(0);
+    setSearchTerm("");
+  }
+
+  async function handleLogout() {
+    if (supabase) {
+      const { error } = await supabase.auth.signOut();
+      if (error) { setToast(error.message); return; }
+    }
+    resetSessionData();
   }
 
   async function handleCreateRetailer(input: {
@@ -1038,6 +1194,11 @@ export function App() {
   }
 
   async function finishSale(emitFiscal: boolean) {
+    if (finalizingSale.current) return;
+    if (emitFiscal && !canEdit(companyContext?.perfil, "nfce", companyContext?.permissoesNegadas)) {
+      setToast("Seu acesso não permite emitir NFC-e.");
+      return;
+    }
     const error = validateSale();
     if (error) {
       setToast(error);
@@ -1057,29 +1218,51 @@ export function App() {
         return;
       }
 
+      finalizingSale.current = true;
+      const version = sessionVersion.current;
       try {
-        const vendaId = await finalizeRemoteSale({
+        const request = {
           empresaId: companyContext.empresaId,
           cart,
           clienteCpf: consumerCpf,
           formaPagamento: paymentMethod,
           descontoTotal: globalDiscount
-        });
-        const saleReceipt = buildSaleReceiptSnapshot(vendaId, emitFiscal ? "ENVIANDO" : "NAO_EMITIDA", companyContext.perfil);
+        };
+        const signature = {
+          empresaId: request.empresaId,
+          clienteCpf: request.clienteCpf.trim(),
+          formaPagamento: request.formaPagamento,
+          descontoTotal: request.descontoTotal,
+          itens: cart.map((item) => ({ produtoId: item.product.id, quantidade: item.quantidade, desconto: item.desconto }))
+            .sort((a, b) => a.produtoId.localeCompare(b.produtoId))
+        };
+        const vendaId = await finalizeRemoteSale({ ...request, operacaoId: saleAttempts.current.keyFor(signature) });
+        if (version !== sessionVersion.current) return;
+        saleAttempts.current.confirm(signature);
+        const saleReceipt = buildSaleReceiptSnapshot(vendaId, "NAO_EMITIDA", companyContext.perfil);
 
-        if (emitFiscal) {
-          const { error: fiscalError } = await invokeFiscalFunction("emitir-nfce", { venda_id: vendaId });
-          if (fiscalError) throw fiscalError;
-        }
-
+        setAutoPrintReceipt(false);
         setReceiptSale(saleReceipt);
         setCart([]);
         setGlobalDiscount(0);
         setConsumerCpf("");
+        let fiscalMessage = "";
+        if (emitFiscal) {
+          try {
+            const result = await handleEmitInvoice(saleReceipt);
+            setReceiptSale({ ...saleReceipt, statusFiscal: result.status });
+            fiscalMessage = `Venda salva. NFC-e: ${result.status}${result.motivo ? ` · ${result.motivo}` : ""}.`;
+          } catch (cause) {
+            fiscalMessage = `Venda salva. ${cause instanceof Error ? cause.message : "Falha na emissão."} Acompanhe em Emissão de Notas.`;
+          }
+        }
+        if (receiptPrintSettings.automatico) setAutoPrintReceipt(true);
         await refreshRemoteData();
-        setToast(emitFiscal ? "Venda salva e enviada para emissão NFC-e." : "Venda salva com baixa de estoque.");
+        setToast(fiscalMessage || "Venda salva com sucesso.");
       } catch (remoteError) {
         setToast(remoteError instanceof Error ? remoteError.message : "Falha ao finalizar venda.");
+      } finally {
+        finalizingSale.current = false;
       }
       return;
     }
@@ -1115,6 +1298,7 @@ export function App() {
       ...current
     ]);
 
+    setAutoPrintReceipt(receiptPrintSettings.automatico);
     setReceiptSale(saleRecord);
     setCart([]);
     setGlobalDiscount(0);
@@ -1122,16 +1306,70 @@ export function App() {
     setToast(emitFiscal ? "Venda confirmada. Emissão NFC-e deve seguir pela Edge Function." : "Venda finalizada sem emissão fiscal.");
   }
 
-  async function triggerFiscalAction(action: "reenviar-nfce" | "consultar-nfce" | "cancelar-nfce", document: FiscalDocument) {
+  async function handleEmitInvoice(sale: SaleRecord): Promise<FiscalEmissionResult> {
+    if (!remoteMode || !companyContext) throw new Error("Entre na conta da empresa para emitir uma NFC-e.");
+    if (!canEdit(companyContext.perfil, "nfce", companyContext.permissoesNegadas)) throw new Error("Seu acesso não permite emitir notas fiscais.");
+    const blocked = licenseBlockMessage(companyContext);
+    if (blocked) throw new Error(blocked);
+    const issues = [...fiscalSetupIssues(fiscalSettings, fiscalApiStatus), ...saleFiscalIssues(sale)];
+    if (issues.length) throw new Error(issues.join(" "));
+
+    try {
+      const { data, error } = await invokeFiscalFunction<{
+        data?: { status: FiscalStatus; numero?: string; chave_acesso?: string; protocolo?: string; motivo_rejeicao?: string };
+      }>(sale.statusFiscal === "REJEITADA" || sale.documentoStatus === "REJEITADA" ? "reenviar-nfce" : "emitir-nfce", { venda_id: sale.id });
+      if (error) throw error;
+      if (!data?.data?.status) throw new Error("A emissão não retornou um status. Consulte o histórico fiscal antes de tentar novamente.");
+      const invoice = data.data;
+      if (invoice.status === "AUTORIZADA" && (!invoice.chave_acesso || !invoice.protocolo)) {
+        throw new Error("Retorno fiscal sem chave ou protocolo. Consulte o status da nota antes de tentar novamente.");
+      }
+      return { status: invoice.status, numero: invoice.numero, chave: invoice.chave_acesso, protocolo: invoice.protocolo, motivo: invoice.motivo_rejeicao };
+    } finally {
+      await refreshRemoteData(companyContext.empresaId);
+    }
+  }
+
+  async function handleCorrectSaleFiscalItem(sale: SaleRecord, item: SaleItemRecord, form: FiscalOutputForm, reason: string) {
+    if (!remoteMode || !companyContext || companyContext.perfil !== "admin"
+      || !canEdit(companyContext.perfil, "fiscal", companyContext.permissoesNegadas)
+      || !canEdit(companyContext.perfil, "nfce", companyContext.permissoesNegadas)) {
+      throw new Error("Somente admin com permissões fiscal e de NFC-e pode corrigir esta venda.");
+    }
+    const blocked = licenseBlockMessage(companyContext);
+    if (blocked) throw new Error(blocked);
+    const issues = fiscalOutputIssues(form);
+    if (issues.length) throw new Error(`Dados fiscais pendentes: ${issues.join("; ")}.`);
+    await correctRemoteSaleItemFiscal({
+      empresaId: companyContext.empresaId, saleId: sale.id, itemId: item.id,
+      expectedRevision: item.revisaoFiscal ?? 0, form, reason
+    });
+    await refreshRemoteData(companyContext.empresaId);
+    setToast("Snapshot fiscal do item corrigido e auditado. Revise novamente antes de emitir.");
+  }
+
+  async function triggerFiscalAction(action: "consultar-nfce" | "cancelar-nfce", document: FiscalDocument) {
+    let reason = "";
+    if (action === "cancelar-nfce") {
+      if (!["admin", "gerente"].includes(companyContext?.perfil ?? "") || !canEdit(companyContext?.perfil, "nfce", companyContext?.permissoesNegadas)) {
+        setToast("Seu cargo não permite cancelar notas fiscais.");
+        return;
+      }
+      reason = window.prompt("Motivo do cancelamento da NFC-e (mínimo de 15 caracteres):")?.trim() ?? "";
+      if (!reason) return;
+      if (reason.length < 15) {
+        setToast("Informe um motivo com pelo menos 15 caracteres.");
+        return;
+      }
+    }
     const payload =
       action === "cancelar-nfce"
-        ? { documento_fiscal_id: document.id, motivo: "Cancelamento solicitado pelo operador." }
-        : action === "reenviar-nfce"
-          ? { venda_id: document.venda }
-          : { documento_fiscal_id: document.id };
+        ? { documento_fiscal_id: document.id, motivo: reason }
+        : { documento_fiscal_id: document.id };
 
     const { error } = await invokeFiscalFunction(action, payload);
-    setToast(error ? error.message : `Solicitação enviada para ${action}.`);
+    await refreshRemoteData();
+    setToast(error ? error.message : "Histórico fiscal atualizado.");
   }
 
   async function handleFiscalFiles(document: FiscalDocument) {
@@ -1269,22 +1507,27 @@ export function App() {
     };
   }
 
-  async function handleCreateProduct(input: Omit<ProductInput, "empresaId">) {
+  async function handleCreateProduct(input: Omit<ProductInput, "empresaId">): Promise<boolean> {
     if (remoteMode && companyContext) {
       const licenseMessage = licenseBlockMessage(companyContext);
-      if (licenseMessage) return setToast(`Cadastro bloqueado: ${licenseMessage}`);
+      if (licenseMessage) {
+        setToast(`Cadastro bloqueado: ${licenseMessage}`);
+        return false;
+      }
       if (!licenseCanCreateProduct(companyContext)) {
-        return setToast("Cadastro bloqueado: limite de produtos atingido para o plano contratado.");
+        setToast("Cadastro bloqueado: limite de produtos atingido para o plano contratado.");
+        return false;
       }
 
       try {
         const product = await createRemoteProduct({ ...input, empresaId: companyContext.empresaId });
         setProducts((current) => [product, ...current]);
         setToast("Produto cadastrado com segurança fiscal.");
+        return true;
       } catch (error) {
         setToast(error instanceof Error ? error.message : "Falha ao cadastrar produto.");
+        return false;
       }
-      return;
     }
 
     const product: Product = {
@@ -1311,6 +1554,33 @@ export function App() {
     };
     setProducts((current) => [buildLocalProduct(input), ...current]);
     setToast("Produto cadastrado no modo demonstração.");
+    return true;
+  }
+
+  async function handleEditProduct(input: Omit<ProductEditInput, "empresaId" | "productId">): Promise<boolean> {
+    const product = products.find((item) => item.id === editingProductId);
+    if (!product) return false;
+    if (!canEdit(companyContext?.perfil, "products", companyContext?.permissoesNegadas) || !licenseCanOperate(companyContext)) {
+      setToast("Seu acesso não permite editar produtos.");
+      return false;
+    }
+    try {
+      const updated = remoteMode && companyContext
+        ? await updateRemoteProduct({ ...input, empresaId: companyContext.empresaId, productId: product.id })
+        : {
+          ...product, ...input,
+          codigo: input.codigo.trim(), descricao: input.descricao.trim(), unidade: input.unidade.trim().toUpperCase(),
+          margem: input.precoCusto > 0 ? ((input.precoVenda - input.precoCusto) / input.precoCusto) * 100 : 0
+        };
+      setProducts((current) => current.map((item) => item.id === product.id ? updated : item));
+      setCart((current) => current.map((item) => item.product.id === product.id ? { ...item, product: updated } : item));
+      setEditingProductId(null);
+      setToast("Produto atualizado.");
+      return true;
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "Falha ao editar produto.");
+      return false;
+    }
   }
 
   async function handleImportProducts(inputs: Omit<ProductInput, "empresaId">[]) {
@@ -1366,12 +1636,7 @@ export function App() {
               estoqueAtual: item.quantidade,
               estoqueMinimo: 0,
               unidade: item.unidade || "UN",
-              ncm: item.ncm || "",
-              cest: "",
-              cfop: item.cfop || "5102",
-              origem: "0",
-              csosn: "102",
-              cst: "",
+              ...emptyFiscalFields(item.ncm),
               aliquotaIcms: undefined,
               unidadeComercialFiscal: item.unidade || "UN"
             }))
@@ -1422,12 +1687,7 @@ export function App() {
           estoqueAtual: item.quantidade,
           estoqueMinimo: 0,
           unidade: item.unidade || "UN",
-          ncm: item.ncm || "",
-          cest: "",
-          cfop: item.cfop || "5102",
-          origem: "0",
-          csosn: "102",
-          cst: "",
+          ...emptyFiscalFields(item.ncm),
           aliquotaIcms: undefined,
           unidadeComercialFiscal: item.unidade || "UN"
         })
@@ -1483,20 +1743,26 @@ export function App() {
     valorUnitario?: number;
     valorTotal?: number;
     documentoOrigem?: string;
-  }) {
+  }): Promise<boolean> {
     if (!companyContext || !remoteMode) {
       setToast("Movimentação de estoque exige Supabase conectado.");
-      return;
+      return false;
     }
 
-    if (!licenseCanOperate(companyContext)) return setToast(`Movimentação bloqueada: ${licenseBlockMessage(companyContext)}`);
+    if (!canEdit(companyContext.perfil, "stock", companyContext.permissoesNegadas) || !licenseCanOperate(companyContext)) {
+      setToast("Movimentação de estoque não permitida para este acesso ou licença.");
+      return false;
+    }
 
     try {
       await createRemoteStockMovement({ ...input, empresaId: companyContext.empresaId });
       await refreshRemoteData();
       setToast("Estoque movimentado com histórico.");
+      setStockEntryProductId(null);
+      return true;
     } catch (error) {
       setToast(error instanceof Error ? error.message : "Falha ao movimentar estoque.");
+      return false;
     }
   }
 
@@ -1538,9 +1804,6 @@ export function App() {
     ambiente: "homologacao" | "producao";
     serieNfce: string;
     proximoNumeroNfce: number;
-    cscId?: string;
-    cscToken?: string;
-    certificadoPath?: string;
   }) {
     if (!companyContext) {
       setToast("Empresa não carregada.");
@@ -1553,6 +1816,87 @@ export function App() {
       setToast("Configuração fiscal salva com segurança.");
     } catch (error) {
       setToast(error instanceof Error ? error.message : "Falha ao salvar configuração fiscal.");
+    }
+  }
+
+  async function handleSaveFocusToken(token: string) {
+    if (!companyContext) return false;
+    try {
+      await saveFocusHomologationToken(companyContext.empresaId, token);
+      setFiscalApiStatus(await loadFiscalApiStatus(companyContext.empresaId));
+      setToast("Token de homologação da Focus configurado para esta empresa.");
+      return true;
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "Falha ao configurar o token Focus.");
+      return false;
+    }
+  }
+
+  async function handleSaveFocusReceivedToken(token: string) {
+    if (!companyContext) return false;
+    try {
+      await saveFocusReceivedToken(companyContext.empresaId, token);
+      setFiscalApiStatus(await loadFiscalApiStatus(companyContext.empresaId));
+      setToast("Token de produção para NF-e recebidas salvo.");
+      return true;
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "Falha ao configurar o token de recebimento.");
+      return false;
+    }
+  }
+
+  async function handleSaveFiscalOutput(productId: string, form: FiscalOutputForm) {
+    if (!companyContext || !canEdit(companyContext.perfil, "fiscal", companyContext.permissoesNegadas)
+      || !canEdit(companyContext.perfil, "products", companyContext.permissoesNegadas)) {
+      setToast("Seu acesso não permite alterar a tributação de saída.");
+      return false;
+    }
+    if (!licenseCanOperate(companyContext)) {
+      setToast(licenseBlockMessage(companyContext));
+      return false;
+    }
+    const issues = fiscalOutputIssues(form);
+    if (issues.length) {
+      setToast(`Dados fiscais pendentes: ${issues.join("; ")}.`);
+      return false;
+    }
+    const values = {
+      ncm: form.ncm, cest: form.cest, cfop: form.cfop, origem: form.origem,
+      csosn: form.csosn, cst: form.cst,
+      aliquotaIcms: form.aliquotaIcms ? Number(form.aliquotaIcms) : undefined,
+      unidadeComercialFiscal: form.unidadeComercialFiscal,
+      pisSituacaoTributaria: form.pisSituacaoTributaria,
+      cofinsSituacaoTributaria: form.cofinsSituacaoTributaria,
+      pisAliquotaPorcentual: form.pisAliquotaPorcentual ? Number(form.pisAliquotaPorcentual) : undefined,
+      cofinsAliquotaPorcentual: form.cofinsAliquotaPorcentual ? Number(form.cofinsAliquotaPorcentual) : undefined,
+      fiscalSaidaObservacao: form.fiscalSaidaObservacao.trim()
+    };
+    try {
+      const updated = remoteMode
+        ? await updateRemoteProductFiscalOutput({ empresaId: companyContext.empresaId, productId, ...values })
+        : { ...products.find((product) => product.id === productId)!, ...values };
+      setProducts((current) => current.map((product) => product.id === productId ? updated : product));
+      setToast("Tributação de saída salva para este produto. Vendas anteriores não foram alteradas.");
+      return true;
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "Falha ao salvar tributação de saída.");
+      return false;
+    }
+  }
+
+  async function handleUploadFiscalCertificate(file: File, password: string) {
+    if (!companyContext) {
+      setToast("Empresa não carregada.");
+      return false;
+    }
+    try {
+      await uploadFiscalCertificate(companyContext.empresaId, file, password);
+      setFiscalSettings(await loadFiscalSettings(companyContext.empresaId));
+      setToast("Certificado enviado. A validação para emissão fiscal ainda está pendente.");
+      return true;
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "Falha ao enviar certificado.");
+      return false;
     }
   }
 
@@ -1618,15 +1962,41 @@ export function App() {
     }
   }
 
+  function handleUpdateReceiptPrintSettings(settings: ReceiptPrintSettings) {
+    if (!saveReceiptPrintSettings(companyContext?.empresaId ?? "demo", settings)) {
+      setToast("Não foi possível salvar a impressão neste navegador.");
+      return;
+    }
+    setReceiptPrintSettings(settings);
+  }
+
+  if (!isSupabaseConfigured && !isDemoModeEnabled) {
+    return <ConfigurationErrorScreen />;
+  }
+
+  if (passwordRecoveryMode) {
+    return <PasswordResetScreen onSubmit={handleUpdatePassword} onCancel={handleCancelPasswordReset} toast={toast} />;
+  }
+
   if (!isAuthenticated) {
-    return <LoginScreen onLogin={handleLogin} onCreateRetailer={handleCreateRetailer} toast={toast} domainContext={domainContext} />;
+    return (
+      <LoginScreen
+        onLogin={handleLogin}
+        onCreateRetailer={handleCreateRetailer}
+        onRequestPasswordReset={handleRequestPasswordReset}
+        toast={toast}
+        domainContext={domainContext}
+      />
+    );
   }
 
   if (isSupabaseConfigured && !loadingRemote && domainContext && !companyContext && !superAdminProfile) {
+    if (accountantAccount) return <AccountantPortal companies={accountantCompanies} onLogout={handleLogout} />;
     return <DomainAccessScreen domainContext={domainContext} onLogout={handleLogout} toast={toast} />;
   }
 
   if (isSupabaseConfigured && !loadingRemote && !companyContext && !superAdminProfile) {
+    if (accountantAccount) return <AccountantPortal companies={accountantCompanies} onLogout={handleLogout} />;
     return <CreateCompanyScreen onCreateCompany={handleCreateCompany} toast={toast} />;
   }
 
@@ -1724,7 +2094,8 @@ export function App() {
             onConsumerCpf={setConsumerCpf}
             onFinish={finishSale}
             onToggleCart={() => setCartVisible((value) => !value)}
-            canSell={canEdit(companyContext?.perfil, "sales") && canOperateByLicense}
+            canSell={canEdit(companyContext?.perfil, "sales", companyContext?.permissoesNegadas) && canOperateByLicense}
+            canIssue={canEdit(companyContext?.perfil, "nfce", companyContext?.permissoesNegadas) && canOperateByLicense}
             compactMode={generalSettings?.pdvModoCompacto ?? false}
           />
         )}
@@ -1733,27 +2104,79 @@ export function App() {
             sales={sales}
             onCancel={handleCancelSale}
             onSettleStock={handleSettleSaleStock}
-            onPrintReceipt={setReceiptSale}
+            onPrintReceipt={(sale) => { setAutoPrintReceipt(false); setReceiptSale(sale); }}
             restoreStockOnCancel={restoreStockOnCancel}
-            canSettleStock={canEdit(companyContext?.perfil, "stock") && canOperateByLicense}
+            canSettleStock={canEdit(companyContext?.perfil, "stock", companyContext?.permissoesNegadas) && canOperateByLicense}
           />
         )}
         {activeModule === "produtos" && (
-          <ProductsModule products={products} onCreateProduct={handleCreateProduct} onImportInvoiceProducts={handleImportInvoiceProducts} canManage={canEdit(companyContext?.perfil, "products") && canOperateByLicense} />
+          <ProductsModule
+            products={products}
+            empresaId={remoteMode ? companyContext?.empresaId : undefined}
+            empresaCnpj={companyContext?.cnpj}
+            receivedTokenConfigured={fiscalApiStatus?.receivedTokenConfigured}
+            onCreateProduct={handleCreateProduct}
+            onEditProduct={(product) => setEditingProductId(product.id)}
+            onImportInvoiceProducts={handleImportInvoiceProducts}
+            canManage={canEdit(companyContext?.perfil, "products", companyContext?.permissoesNegadas) && canOperateByLicense}
+            blockReason={editBlockReason(companyContext?.perfil, "products", companyContext?.permissoesNegadas ?? [], canOperateByLicense)}
+            licenseMessage={currentLicenseMessage}
+          />
         )}
         {activeModule === "estoque" && (
-          <StockModule products={products} />
+          <StockModule products={products}
+            canEditProduct={canEdit(companyContext?.perfil, "products", companyContext?.permissoesNegadas) && canOperateByLicense}
+            canStockEntry={remoteMode && canEdit(companyContext?.perfil, "stock", companyContext?.permissoesNegadas) && canOperateByLicense}
+            onEditProduct={(product) => setEditingProductId(product.id)}
+            onStockEntry={(product) => setStockEntryProductId(product.id)} />
         )}
-        {activeModule === "clientes" && <CustomersModule customers={customers} onCreateCustomer={handleCreateCustomer} canManage={canEdit(companyContext?.perfil, "customers") && canOperateByLicense} />}
-        {activeModule === "nfce" && <FiscalDocumentsModule documents={documents} onAction={triggerFiscalAction} onFiles={handleFiscalFiles} />}
+        {activeModule === "clientes" && <CustomersModule customers={customers} onCreateCustomer={handleCreateCustomer} canManage={canEdit(companyContext?.perfil, "customers", companyContext?.permissoesNegadas) && canOperateByLicense} />}
+        {activeModule === "nfce" && <FiscalEmissionModule
+          sales={sales}
+          documents={documents}
+          settings={fiscalSettings}
+          apiStatus={fiscalApiStatus}
+          canIssue={canEdit(companyContext?.perfil, "nfce", companyContext?.permissoesNegadas)}
+          canConfigure={canEdit(companyContext?.perfil, "fiscal", companyContext?.permissoesNegadas)}
+          companyUf={companyContext?.uf}
+          onSimulateRule={remoteMode && companyContext ? (productId, date, uf) => simulateFiscalOutputRule(companyContext.empresaId, productId, date, uf) : undefined}
+          canCorrect={remoteMode && companyContext?.perfil === "admin" && canEdit(companyContext?.perfil, "fiscal", companyContext?.permissoesNegadas) && canEdit(companyContext?.perfil, "nfce", companyContext?.permissoesNegadas) && canOperateByLicense}
+          blockReason={currentLicenseMessage}
+          refreshing={loadingRemote}
+          onRefresh={() => refreshRemoteData()}
+          onConfigure={() => setActiveModule("fiscal")}
+          onNewSale={() => setActiveModule("pdv")}
+          onEmit={handleEmitInvoice}
+          onCorrectItem={handleCorrectSaleFiscalItem}
+          renderHistory={(onRetry) => <FiscalDocumentsModule documents={documents} onAction={triggerFiscalAction} onFiles={handleFiscalFiles} onRetry={onRetry} canIssue={canEdit(companyContext?.perfil, "nfce", companyContext?.permissoesNegadas) && canOperateByLicense} canCancel={["admin", "gerente"].includes(companyContext?.perfil ?? "") && canEdit(companyContext?.perfil, "nfce", companyContext?.permissoesNegadas)} />}
+        />}
         {activeModule === "relatorios" && <ReportsExportModule documents={documents} products={products} sales={sales} />}
-        {activeModule === "fiscal" && <FiscalSettingsModule settings={fiscalSettings} apiStatus={fiscalApiStatus} onSave={handleSaveFiscalSettings} canManage={canEdit(companyContext?.perfil, "fiscal")} />}
+        {activeModule === "fiscal" && <div className="fiscal-settings-workspace">
+          <div className="fiscal-tabs" role="tablist" aria-label="Configurações fiscais">
+            <button type="button" role="tab" aria-selected={fiscalSettingsTab === "emissor"} className={fiscalSettingsTab === "emissor" ? "active" : ""} onClick={() => setFiscalSettingsTab("emissor")}>Emissor e integração</button>
+            <button type="button" role="tab" aria-selected={fiscalSettingsTab === "saida"} className={fiscalSettingsTab === "saida" ? "active" : ""} onClick={() => setFiscalSettingsTab("saida")}>Tributação de saída</button>
+            <button type="button" role="tab" aria-selected={fiscalSettingsTab === "regras"} className={fiscalSettingsTab === "regras" ? "active" : ""} onClick={() => setFiscalSettingsTab("regras")}>Perfis e regras</button>
+          </div>
+          {fiscalSettingsTab === "emissor"
+            ? <FiscalSettingsModule settings={fiscalSettings} apiStatus={fiscalApiStatus} onSave={handleSaveFiscalSettings} onSaveToken={handleSaveFocusToken} onSaveReceivedToken={handleSaveFocusReceivedToken} canManage={canEdit(companyContext?.perfil, "fiscal", companyContext?.permissoesNegadas)} />
+            : fiscalSettingsTab === "saida"
+              ? <FiscalOutputProducts products={products} canManage={canEdit(companyContext?.perfil, "fiscal", companyContext?.permissoesNegadas) && canEdit(companyContext?.perfil, "products", companyContext?.permissoesNegadas) && canOperateByLicense} licenseMessage={currentLicenseMessage} onSave={handleSaveFiscalOutput} />
+              : <FiscalRulesWorkbench empresaId={companyContext?.empresaId} products={products} companyUf={companyContext?.uf} companyRegime={companyContext?.regimeTributario} canManage={canEdit(companyContext?.perfil, "fiscal", companyContext?.permissoesNegadas) && canEdit(companyContext?.perfil, "products", companyContext?.permissoesNegadas) && canOperateByLicense} licenseMessage={currentLicenseMessage} onProductAssigned={() => refreshRemoteData(companyContext?.empresaId)} onSaveFiscalOutput={handleSaveFiscalOutput} />}
+        </div>}
         {activeModule === "empresa" && <CompanyProfileModule company={companyContext} onSave={handleUpdateCompanyProfile} canManage={companyContext?.perfil === "admin"} />}
         {activeModule === "usuarios" && (
-          <UsersModule users={companyUsers} onCreateUser={handleCreateCompanyUser} onUpdateUser={handleUpdateCompanyUser} canManage={canEdit(companyContext?.perfil, "users") && canOperateByLicense} />
+          <UsersModule users={companyUsers} onCreateUser={handleCreateCompanyUser} onUpdateUser={handleUpdateCompanyUser} canManage={canEdit(companyContext?.perfil, "users", companyContext?.permissoesNegadas) && canOperateByLicense} />
         )}
-        {activeModule === "gerais" && <ProductionGeneralSettingsModule settings={generalSettings} onSave={handleSaveGeneralSettings} canManage={companyContext?.perfil === "admin"} />}
-        {receiptSale && <SaleReceiptModal sale={receiptSale} company={companyContext} onClose={() => setReceiptSale(null)} />}
+        {activeModule === "gerais" && <ProductionGeneralSettingsModule settings={generalSettings} onSave={handleSaveGeneralSettings} canManage={companyContext?.perfil === "admin"} printSettings={receiptPrintSettings} onUpdatePrintSettings={handleUpdateReceiptPrintSettings} />}
+        {editingProductId && products.find((product) => product.id === editingProductId) && (
+          <ProductEditDialog key={editingProductId} product={products.find((product) => product.id === editingProductId)!}
+            onSave={handleEditProduct} onClose={() => setEditingProductId(null)} />
+        )}
+        {stockEntryProductId && products.find((product) => product.id === stockEntryProductId) && (
+          <StockEntryDialog key={stockEntryProductId} product={products.find((product) => product.id === stockEntryProductId)!}
+            onSave={handleCreateStockMovement} onClose={() => setStockEntryProductId(null)} />
+        )}
+        {receiptSale && <SaleReceiptModal sale={receiptSale} company={companyContext} autoPrint={autoPrintReceipt} paperWidth={receiptPrintSettings.larguraPapel} printerName={receiptPrintSettings.impressora} onClose={() => { setAutoPrintReceipt(false); setReceiptSale(null); }} />}
       </main>
     </div>
   );
@@ -1783,6 +2206,7 @@ function LicenseBanner({ license, message }: { license: CompanyContext["license"
 function LoginScreen({
   onLogin,
   onCreateRetailer,
+  onRequestPasswordReset,
   toast,
   domainContext
 }: {
@@ -1794,12 +2218,13 @@ function LoginScreen({
     nomeFantasia: string;
     cnpj: string;
   }) => void;
+  onRequestPasswordReset: (email: string) => void;
   toast: string;
   domainContext: DomainResolution | null;
 }) {
-  const [mode, setMode] = useState<"login" | "signup">("login");
-  const [email, setEmail] = useState("admin@strategiccore.systems");
-  const [password, setPassword] = useState("demo123");
+  const [mode, setMode] = useState<"login" | "signup" | "forgot">("login");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [razaoSocial, setRazaoSocial] = useState("");
   const [nomeFantasia, setNomeFantasia] = useState("");
   const [cnpj, setCnpj] = useState("");
@@ -1823,8 +2248,10 @@ function LoginScreen({
           event.preventDefault();
           if (mode === "login") {
             onLogin(email, password);
-          } else {
+          } else if (mode === "signup") {
             onCreateRetailer({ email, password, razaoSocial, nomeFantasia, cnpj });
+          } else {
+            onRequestPasswordReset(email);
           }
         }}
       >
@@ -1832,7 +2259,8 @@ function LoginScreen({
           <LockKeyhole size={16} />
           {domainContext ? `Domínio ${domainContext.dominio}` : "Ambiente empresarial seguro"}
         </div>
-        <h2>{mode === "login" ? "Acesso operacional" : "Nova conta revendedor"}</h2>
+        <h2>{mode === "login" ? "Acesso operacional" : mode === "signup" ? "Nova conta revendedor" : "Recuperar senha"}</h2>
+        {mode === "forgot" && <p className="hint">Informe seu e-mail e enviaremos um link seguro para criar uma nova senha.</p>}
         {mode === "signup" && (
           <>
             <label>
@@ -1851,31 +2279,103 @@ function LoginScreen({
         )}
         <label>
           E-mail
-          <input value={email} onChange={(event) => setEmail(event.target.value)} type="email" autoComplete="email" />
+          <input value={email} onChange={(event) => setEmail(event.target.value)} type="email" autoComplete="email" required />
         </label>
-        <label>
-          Senha
-          <input
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            type="password"
-            autoComplete="current-password"
-          />
-        </label>
+        {mode !== "forgot" && (
+          <label>
+            Senha
+            <input
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              type="password"
+              autoComplete={mode === "login" ? "current-password" : "new-password"}
+              required
+            />
+          </label>
+        )}
         <button className="primary-button" type="submit">
-          {mode === "login" ? "Entrar" : "Criar revendedor"}
+          {mode === "login" ? "Entrar" : mode === "signup" ? "Criar revendedor" : "Enviar link de recuperação"}
         </button>
-        <button type="button" className="text-button" onClick={() => setMode(mode === "login" ? "signup" : "login")}>
-          {mode === "login" ? "Criar conta de revendedor" : "Já tenho conta"}
-        </button>
+        {isPublicSignupEnabled && mode !== "forgot" && (
+          <button type="button" className="text-button" onClick={() => setMode(mode === "login" ? "signup" : "login")}>
+            {mode === "login" ? "Criar conta de revendedor" : "Já tenho conta"}
+          </button>
+        )}
         {mode === "login" && (
-          <button type="button" className="text-button">
+          <button type="button" className="text-button" onClick={() => setMode("forgot")}>
             Esqueci minha senha
           </button>
         )}
-        {!isSupabaseConfigured && <p className="hint">Modo demonstração ativo até configurar o Supabase.</p>}
+        {mode === "forgot" && (
+          <button type="button" className="text-button" onClick={() => setMode("login")}>
+            Voltar para o login
+          </button>
+        )}
+        {isDemoModeEnabled && <p className="hint">Modo demonstração local ativo.</p>}
         {toast && <p className="form-error">{toast}</p>}
       </form>
+    </main>
+  );
+}
+
+function PasswordResetScreen({
+  onSubmit,
+  onCancel,
+  toast
+}: {
+  onSubmit: (password: string) => void;
+  onCancel: () => void;
+  toast: string;
+}) {
+  const [password, setPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const [localError, setLocalError] = useState("");
+
+  return (
+    <main className="login-page single-card-login">
+      <form
+        className="login-card"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (password.length < 8) {
+            setLocalError("A nova senha deve ter pelo menos 8 caracteres.");
+            return;
+          }
+          if (password !== confirmation) {
+            setLocalError("As senhas informadas não são iguais.");
+            return;
+          }
+          setLocalError("");
+          onSubmit(password);
+        }}
+      >
+        <div className="security-chip"><KeyRound size={16} /> Recuperação segura</div>
+        <h2>Criar nova senha</h2>
+        <p className="hint">Defina uma nova senha para voltar a acessar o CoreFlow PDV.</p>
+        <label>
+          Nova senha
+          <input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password" minLength={8} required />
+        </label>
+        <label>
+          Confirmar nova senha
+          <input type="password" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="new-password" minLength={8} required />
+        </label>
+        <button className="primary-button" type="submit">Atualizar senha</button>
+        <button className="text-button" type="button" onClick={onCancel}>Cancelar e voltar</button>
+        {(localError || toast) && <p className="form-error">{localError || toast}</p>}
+      </form>
+    </main>
+  );
+}
+
+function ConfigurationErrorScreen() {
+  return (
+    <main className="login-page single-card-login">
+      <section className="login-card configuration-error" role="alert">
+        <div className="security-chip"><AlertTriangle size={16} /> Configuração necessária</div>
+        <h2>CoreFlow indisponível</h2>
+        <p className="hint">A autenticação empresarial não foi configurada neste ambiente. Contate o administrador da Strategic Core Systems.</p>
+      </section>
     </main>
   );
 }
@@ -2040,12 +2540,33 @@ function Sidebar({
 function SaleReceiptModal({
   sale,
   company,
+  autoPrint,
+  paperWidth,
+  printerName,
   onClose
 }: {
   sale: SaleRecord;
   company: CompanyContext | null;
+  autoPrint: boolean;
+  paperWidth: 58 | 80;
+  printerName: string;
   onClose: () => void;
 }) {
+  const [printError, setPrintError] = useState("");
+
+  function handlePrint() {
+    setPrintError("");
+    void printReceipt(printerName).catch((error) => {
+      setPrintError(error instanceof Error ? error.message : "Falha ao imprimir o comprovante.");
+    });
+  }
+
+  useEffect(() => {
+    if (!autoPrint) return;
+    const timer = window.setTimeout(handlePrint, 150);
+    return () => window.clearTimeout(timer);
+  }, [autoPrint, printerName]);
+
   const fiscalLabel =
     sale.statusFiscal === "AUTORIZADA"
       ? "NFC-e autorizada"
@@ -2053,8 +2574,8 @@ function SaleReceiptModal({
         ? "NFC-e em processamento"
         : "Comprovante nao fiscal";
 
-  return (
-    <div className="modal-backdrop receipt-modal-backdrop" role="presentation" onMouseDown={onClose}>
+  return createPortal(
+    <div className={`modal-backdrop receipt-modal-backdrop receipt-paper-${paperWidth}`} role="presentation" onMouseDown={onClose}>
       <section className="modal-card receipt-modal" role="dialog" aria-modal="true" aria-label="Comprovante de venda" onMouseDown={(event) => event.stopPropagation()}>
         <div className="modal-header no-print">
           <div>
@@ -2075,50 +2596,60 @@ function SaleReceiptModal({
           </div>
 
           <div className="receipt-divider" />
+          <strong className="receipt-document-title">Comprovante de venda</strong>
           <div className="receipt-meta">
             <span>Venda: <strong>{sale.numero}</strong></span>
             <span>Data: {sale.data}</span>
-            <span>Pagamento: {sale.formaPagamento}</span>
             <span>Cliente: {sale.clienteCpf ? `CPF ${sale.clienteCpf}` : "Consumidor nao identificado"}</span>
             <span>Status: {fiscalLabel}</span>
           </div>
           <div className="receipt-divider" />
 
+          <div className="receipt-list-head"><span>Item / descricao</span><span>Valor</span></div>
           <div className="receipt-items">
-            {sale.itens.map((item) => (
+            {sale.itens.map((item, index) => (
               <div className="receipt-item" key={item.id}>
-                <strong>{item.descricao}</strong>
-                <span>{item.codigo}</span>
-                <span>{item.quantidade} x {formatMoney(item.valorUnitario)} {item.desconto > 0 ? `- desc. ${formatMoney(item.desconto)}` : ""}</span>
-                <b>{formatMoney(item.total)}</b>
+                <div className="receipt-item-name">
+                  <span>{String(index + 1).padStart(3, "0")} {item.codigo}</span>
+                  <strong>{item.descricao}</strong>
+                </div>
+                <div className="receipt-item-values">
+                  <span>{item.quantidade} {item.unidadeComercialFiscal || "UN"} x {formatMoney(item.valorUnitario)}</span>
+                  <b>{formatMoney(item.total)}</b>
+                </div>
+                {item.desconto > 0 && <div className="receipt-item-discount"><span>Desconto no item</span><span>- {formatMoney(item.desconto)}</span></div>}
               </div>
             ))}
           </div>
 
           <div className="receipt-divider" />
           <div className="receipt-totals">
-            <span>Subtotal <strong>{formatMoney(sale.subtotal)}</strong></span>
-            <span>Desconto <strong>{formatMoney(sale.descontoTotal)}</strong></span>
-            <span>Total <strong>{formatMoney(sale.total)}</strong></span>
+            <span>Subtotal dos produtos <strong>{formatMoney(sale.subtotal)}</strong></span>
+            <span>Total de descontos <strong>{formatMoney(sale.descontoTotal)}</strong></span>
+            <span className="receipt-grand-total">Valor total <strong>{formatMoney(sale.total)}</strong></span>
           </div>
+          <div className="receipt-divider" />
+          <div className="receipt-payment"><span>Pagamento: {sale.formaPagamento}</span><strong>{formatMoney(sale.total)}</strong></div>
           <div className="receipt-divider" />
           <p className="receipt-warning">
             {sale.statusFiscal === "AUTORIZADA"
-              ? "Documento fiscal autorizado conforme dados da NFC-e vinculada."
-              : "Este comprovante nao substitui NFC-e modelo 65 autorizada pela SEFAZ."}
+              ? "NFC-e vinculada autorizada. Este comprovante nao substitui o DANFE-NFC-e."
+              : "Comprovante nao fiscal. Nao substitui a NFC-e autorizada pela SEFAZ."}
           </p>
-          <p className="receipt-footer">CoreFlow PDV by Strategic Core Systems</p>
+          <p className="receipt-footer">CoreFlow PDV</p>
         </div>
 
+        {printError && <p className="receipt-print-error no-print" role="alert">{printError}</p>}
         <div className="modal-actions no-print">
           <button className="secondary-button" type="button" onClick={onClose}>Fechar</button>
-          <button className="primary-button" type="button" onClick={() => window.print()}>
+          <button className="primary-button" type="button" onClick={handlePrint}>
             <Printer size={16} />
             Imprimir
           </button>
         </div>
       </section>
-    </div>
+    </div>,
+    document.body
   );
 }
 
@@ -2261,6 +2792,10 @@ function OnboardingAssistant({
 function SuperAdminModule({ profile }: { profile: SuperAdminProfile }) {
   const [companies, setCompanies] = useState<SuperAdminCompanySummary[]>([]);
   const [users, setUsers] = useState<SuperAdminUserLink[]>([]);
+  const [accountsPage, setAccountsPage] = useState<CoreAdminAccountsPage>({ accounts: [], page: 1, total: 0, pageSize: 50 });
+  const [managedCompanyId, setManagedCompanyId] = useState("");
+  const [companyAccountsPage, setCompanyAccountsPage] = useState<CoreAdminAccountsPage>({ accounts: [], page: 1, total: 0, pageSize: 50 });
+  const [companyAccountsLoading, setCompanyAccountsLoading] = useState(false);
   const [domains, setDomains] = useState<any[]>([]);
   const [plans, setPlans] = useState<SaaSPlan[]>([]);
   const [licenses, setLicenses] = useState<CompanyLicense[]>([]);
@@ -2269,14 +2804,30 @@ function SuperAdminModule({ profile }: { profile: SuperAdminProfile }) {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [retailerModalOpen, setRetailerModalOpen] = useState(false);
+  const [companyEditor, setCompanyEditor] = useState<CoreAdminCompanyDetails | null>(null);
+  const [companyEditorLoading, setCompanyEditorLoading] = useState(false);
+  const [permissionsEditor, setPermissionsEditor] = useState<{
+    linkId: string; email: string; profile: string; denied: string[];
+  } | null>(null);
+  const [permissionsError, setPermissionsError] = useState("");
+  const [permissionsSaving, setPermissionsSaving] = useState(false);
+  const canViewAccounts = profile.role === "owner" || profile.role === "admin";
 
   async function refresh() {
     setLoading(true);
     setError("");
     try {
-      const data = await loadSuperAdminDashboard();
+      const [data, accountData, companyAccountData] = await Promise.all([
+        loadSuperAdminDashboard(),
+        canViewAccounts ? loadCoreAdminAccounts(accountsPage.page) : Promise.resolve(accountsPage),
+        canViewAccounts && managedCompanyId
+          ? loadCoreAdminAccounts(companyAccountsPage.page, managedCompanyId)
+          : Promise.resolve(null)
+      ]);
       setCompanies(data.companies);
       setUsers(data.users);
+      setAccountsPage(accountData);
+      if (companyAccountData) setCompanyAccountsPage(companyAccountData);
       setDomains(data.domains);
       setPlans(data.plans);
       setLicenses(data.licenses);
@@ -2285,6 +2836,56 @@ function SuperAdminModule({ profile }: { profile: SuperAdminProfile }) {
       setError(loadError instanceof Error ? loadError.message : "Falha ao carregar Core Admin.");
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function changeAccountsPage(page: number) {
+    setError("");
+    try {
+      setAccountsPage(await loadCoreAdminAccounts(page));
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Falha ao carregar contas.");
+    }
+  }
+
+  async function openManagedCompany(empresaId: string) {
+    setManagedCompanyId(empresaId);
+    setCompanyAccountsPage({ accounts: [], page: 1, total: 0, pageSize: 50 });
+    if (!empresaId) return;
+    setCompanyAccountsLoading(true);
+    setError("");
+    try {
+      setCompanyAccountsPage(await loadCoreAdminAccounts(1, empresaId));
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Falha ao abrir a empresa.");
+    } finally {
+      setCompanyAccountsLoading(false);
+    }
+  }
+
+  async function openCompanyEditor() {
+    if (!managedCompanyId) return;
+    setCompanyEditorLoading(true);
+    setError("");
+    try {
+      setCompanyEditor(await loadCompanyForCoreAdmin(managedCompanyId));
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Falha ao carregar dados da empresa.");
+    } finally {
+      setCompanyEditorLoading(false);
+    }
+  }
+
+  async function changeCompanyAccountsPage(page: number) {
+    if (!managedCompanyId) return;
+    setCompanyAccountsLoading(true);
+    setError("");
+    try {
+      setCompanyAccountsPage(await loadCoreAdminAccounts(page, managedCompanyId));
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Falha ao carregar usuários da empresa.");
+    } finally {
+      setCompanyAccountsLoading(false);
     }
   }
 
@@ -2300,6 +2901,7 @@ function SuperAdminModule({ profile }: { profile: SuperAdminProfile }) {
     (company) => !domains.some((domain: any) => domain.empresa_id === company.id)
   ).length;
   const adminUsers = users.filter((user) => user.perfil === "admin" && user.ativo).length;
+  const managedCompany = companies.find((company) => company.id === managedCompanyId);
   const blockedLicenses = licenses.filter((license) => license.status === "bloqueado" || license.status === "vencido").length;
   const trialLicenses = licenses.filter((license) => license.status === "teste").length;
   const recurringRevenue = licenses
@@ -2366,6 +2968,7 @@ function SuperAdminModule({ profile }: { profile: SuperAdminProfile }) {
           <div className="kpi-grid">
             <Kpi title="Empresas ativas" value={String(activeCompanies)} icon={Building2} tone="success" />
             <Kpi title="Usuários vinculados" value={String(users.length)} icon={Users} />
+            {canViewAccounts && <Kpi title="Contas cadastradas" value={String(accountsPage.total)} icon={Users} />}
             <Kpi title="Domínios ativos" value={`${activeDomains}/${domains.length}`} icon={DatabaseZap} tone={pendingDomains ? "warning" : "success"} />
             <Kpi title="Admins ativos" value={String(adminUsers)} icon={ShieldCheck} />
             <Kpi title="Sem domínio" value={String(companiesWithoutDomain)} icon={Store} tone={companiesWithoutDomain ? "warning" : "success"} />
@@ -2444,22 +3047,70 @@ function SuperAdminModule({ profile }: { profile: SuperAdminProfile }) {
                   `${company.nfceAutorizadas} aut. / ${company.nfceRejeitadas} rej.`
                 ])}
               />
+              {canViewAccounts && <label className="core-admin-company-picker">
+                Gerenciar empresa
+                <select value={managedCompanyId} onChange={(event) => openManagedCompany(event.target.value)}>
+                  <option value="">Selecione uma empresa</option>
+                  {companies.map((company) => <option key={company.id} value={company.id}>{company.nomeFantasia}</option>)}
+                </select>
+              </label>}
             </Panel>
 
-            <Panel title="Usuários e permissões" icon={UserCog}>
+            {canViewAccounts && <Panel title="Todas as contas" icon={Users} className="admin-wide-panel">
+              <ResponsiveTable
+                headers={["Nome", "E-mail", "Acesso Core", "Empresa e cargo"]}
+                rows={accountsPage.accounts.map((account) => [
+                  account.name || "-",
+                  account.email || "Sem e-mail",
+                  account.superAdminRole ? `${account.superAdminCargo || "Core Admin"} (${account.superAdminRole})` : "-",
+                  account.companies.length
+                    ? account.companies.map((link) => `${link.empresaNome}: ${link.perfil}${link.ativo ? "" : " (inativo)"}`).join("; ")
+                    : "Sem vínculo de empresa"
+                ])}
+              />
+              {!accountsPage.accounts.length && <p className="empty-state">Nenhuma conta nesta página.</p>}
+              <div className="core-admin-pagination">
+                <span>{accountsPage.total} conta(s) · Página {accountsPage.page} de {Math.max(1, Math.ceil(accountsPage.total / accountsPage.pageSize))}</span>
+                <div>
+                  <button className="icon-button" type="button" title="Página anterior" aria-label="Página anterior" disabled={accountsPage.page <= 1} onClick={() => changeAccountsPage(accountsPage.page - 1)}><ChevronLeft size={18} /></button>
+                  <button className="icon-button" type="button" title="Próxima página" aria-label="Próxima página" disabled={accountsPage.page * accountsPage.pageSize >= accountsPage.total} onClick={() => changeAccountsPage(accountsPage.page + 1)}><ChevronRight size={18} /></button>
+                </div>
+              </div>
+            </Panel>}
+
+            {canViewAccounts && <div className="core-admin-accountants-wrap"><CoreAdminAccountants companies={companies} /></div>}
+
+            {canViewAccounts && managedCompany && <Panel title={`Gerenciar ${managedCompany.nomeFantasia}`} icon={UserCog} className="admin-wide-panel">
+              <div className="core-admin-company-summary">
+                <StatusLine label="CNPJ" status={managedCompany.cnpj} tone="info" />
+                <StatusLine label="Situação" status={managedCompany.ativo ? "Ativa" : "Inativa"} tone={managedCompany.ativo ? "success" : "warning"} />
+                <StatusLine label="Usuários vinculados" status={String(companyAccountsPage.total)} tone="info" />
+              </div>
+              <button className="secondary-button compact" type="button" disabled={companyEditorLoading} onClick={openCompanyEditor}>
+                {companyEditorLoading ? "Carregando..." : "Editar empresa"}
+              </button>
+              {companyAccountsLoading && <p className="hint">Carregando usuários da empresa...</p>}
               <div className="access-list">
-                {users.map((user) => (
-                  <div className="access-row" key={user.id}>
+                {companyAccountsPage.accounts.map((account) => {
+                  const link = account.companies[0];
+                  if (!link) return null;
+                  return <div className="access-row" key={link.linkId}>
                     <div>
-                      <strong>{user.userId.slice(0, 8)}</strong>
-                      <span>{user.empresaNome}</span>
+                      <strong>{account.name || account.email || account.id.slice(0, 8)}</strong>
+                      <span>{account.email || "Sem e-mail"}</span>
+                      <span>{account.emailConfirmed ? "E-mail confirmado" : "E-mail não confirmado"} · Último login: {account.lastSignInAt ? new Date(account.lastSignInAt).toLocaleString("pt-BR") : "nunca"}</span>
                     </div>
                     <select
-                      value={user.perfil}
+                      aria-label={`Cargo de ${account.email || account.id}`}
+                      value={link.perfil}
                       onChange={async (event) => {
-                        await updateAccessFromCoreAdmin({ usuarios_empresas_id: user.id, perfil: event.target.value });
-                        setSuccess("Perfil atualizado.");
-                        await refresh();
+                        try {
+                          await updateAccessFromCoreAdmin({ usuarios_empresas_id: link.linkId, perfil: event.target.value });
+                          setSuccess("Cargo atualizado. Restrições individuais reiniciadas.");
+                          await refresh();
+                        } catch (updateError) {
+                          setError(updateError instanceof Error ? updateError.message : "Falha ao atualizar cargo.");
+                        }
                       }}
                     >
                       <option value="admin">Admin</option>
@@ -2469,19 +3120,118 @@ function SuperAdminModule({ profile }: { profile: SuperAdminProfile }) {
                       <option value="visualizador">Visualizador</option>
                     </select>
                     <button
-                      className={user.ativo ? "secondary-button compact" : "primary-button compact"}
-                      onClick={async () => {
-                        await updateAccessFromCoreAdmin({ usuarios_empresas_id: user.id, ativo: !user.ativo });
-                        setSuccess(user.ativo ? "Usuário desativado." : "Usuário ativado.");
-                        await refresh();
+                      className="secondary-button compact"
+                      type="button"
+                      onClick={() => {
+                        setPermissionsError("");
+                        setPermissionsEditor({
+                          linkId: link.linkId,
+                          email: account.email || account.name || "Usuário",
+                          profile: link.perfil,
+                          denied: [...link.permissoesNegadas]
+                        });
                       }}
                     >
-                      {user.ativo ? "Desativar" : "Ativar"}
+                      Permissões
                     </button>
-                  </div>
-                ))}
+                    <button
+                      className={link.ativo ? "secondary-button compact" : "primary-button compact"}
+                      onClick={async () => {
+                        try {
+                          await updateAccessFromCoreAdmin({ usuarios_empresas_id: link.linkId, ativo: !link.ativo });
+                          setSuccess(link.ativo ? "Acesso desativado." : "Acesso ativado.");
+                          await refresh();
+                        } catch (updateError) {
+                          setError(updateError instanceof Error ? updateError.message : "Falha ao atualizar acesso.");
+                        }
+                      }}
+                    >
+                      {link.ativo ? "Desativar" : "Ativar"}
+                    </button>
+                  </div>;
+                })}
               </div>
-            </Panel>
+              {!companyAccountsLoading && !companyAccountsPage.accounts.length && <p className="empty-state">Nenhum usuário vinculado a esta empresa.</p>}
+              <div className="core-admin-pagination">
+                <span>Página {companyAccountsPage.page} de {Math.max(1, Math.ceil(companyAccountsPage.total / companyAccountsPage.pageSize))}</span>
+                <div>
+                  <button className="icon-button" type="button" title="Página anterior" aria-label="Página anterior dos usuários" disabled={companyAccountsPage.page <= 1 || companyAccountsLoading} onClick={() => changeCompanyAccountsPage(companyAccountsPage.page - 1)}><ChevronLeft size={18} /></button>
+                  <button className="icon-button" type="button" title="Próxima página" aria-label="Próxima página dos usuários" disabled={companyAccountsPage.page * companyAccountsPage.pageSize >= companyAccountsPage.total || companyAccountsLoading} onClick={() => changeCompanyAccountsPage(companyAccountsPage.page + 1)}><ChevronRight size={18} /></button>
+                </div>
+              </div>
+            </Panel>}
+
+            {companyEditor && <div className="modal-backdrop" role="presentation" onMouseDown={() => setCompanyEditor(null)}>
+              <section className="modal-card core-admin-modal" role="dialog" aria-modal="true" aria-label="Editar empresa" onMouseDown={(event) => event.stopPropagation()}>
+                <div className="modal-header">
+                  <div><span className="eyebrow">Core Admin</span><h2>Editar empresa</h2></div>
+                  <button className="icon-button" type="button" aria-label="Fechar" onClick={() => setCompanyEditor(null)}><X size={18} /></button>
+                </div>
+                <CoreAdminCompanyEditForm
+                  company={companyEditor}
+                  onSubmit={async (input) => {
+                    await updateCompanyFromCoreAdmin(input);
+                    setCompanyEditor(null);
+                    setSuccess("Dados da empresa atualizados.");
+                    await refresh();
+                  }}
+                  onError={setError}
+                />
+              </section>
+            </div>}
+
+            {permissionsEditor && <div className="modal-backdrop" role="presentation" onMouseDown={() => setPermissionsEditor(null)}>
+              <section className="modal-card core-admin-modal" role="dialog" aria-modal="true" aria-label="Permissões individuais" onMouseDown={(event) => event.stopPropagation()}>
+                <div className="modal-header">
+                  <div>
+                    <span className="eyebrow">Core Admin</span>
+                    <h2>Permissões individuais</h2>
+                    <p>{permissionsEditor.email} · {roleLabels[permissionsEditor.profile] ?? permissionsEditor.profile}</p>
+                  </div>
+                  <button className="icon-button" type="button" aria-label="Fechar" onClick={() => setPermissionsEditor(null)}><X size={18} /></button>
+                </div>
+                <div className="individual-permissions">
+                  {editableAreas.map((area) => {
+                    const fromRole = roleCanEdit(permissionsEditor.profile, area.id);
+                    return <label key={area.id} className="individual-permission">
+                      <input
+                        type="checkbox"
+                        checked={fromRole && !permissionsEditor.denied.includes(area.id)}
+                        disabled={!fromRole}
+                        onChange={(event) => setPermissionsEditor((current) => current ? {
+                          ...current,
+                          denied: event.target.checked
+                            ? current.denied.filter((item) => item !== area.id)
+                            : [...current.denied, area.id]
+                        } : null)}
+                      />
+                      <span>{area.label}</span>
+                    </label>;
+                  })}
+                </div>
+                {permissionsError && <p className="form-error" role="alert">{permissionsError}</p>}
+                <div className="entry-actions">
+                  <button className="secondary-button" type="button" disabled={permissionsSaving} onClick={() => setPermissionsEditor(null)}>Cancelar</button>
+                  <button className="primary-button" type="button" disabled={permissionsSaving} onClick={async () => {
+                    setPermissionsSaving(true);
+                    setPermissionsError("");
+                    try {
+                      await updateAccessFromCoreAdmin({
+                        usuarios_empresas_id: permissionsEditor.linkId,
+                        permissoes_negadas: permissionsEditor.denied
+                      });
+                      setPermissionsEditor(null);
+                      setSuccess("Permissões individuais atualizadas.");
+                      await refresh();
+                    } catch (updateError) {
+                      setPermissionsError(updateError instanceof Error ? updateError.message : "Falha ao atualizar permissões.");
+                    } finally {
+                      setPermissionsSaving(false);
+                    }
+                  }}>{permissionsSaving ? "Salvando..." : "Salvar permissões"}</button>
+                </div>
+              </section>
+            </div>}
 
             <Panel title="Domínios por empresa" icon={Store}>
               <ResponsiveTable
@@ -2532,7 +3282,7 @@ function BillingPanel({
   const orderedInvoices = [...invoices].sort((a, b) => a.vencimento.localeCompare(b.vencimento));
 
   return (
-    <Panel title="Cobranças e renovações" icon={WalletCards}>
+    <Panel title="Cobranças e renovações" icon={WalletCards} className="admin-wide-panel">
       <div className="billing-list">
         {orderedInvoices.slice(0, 8).map((invoice) => (
           <BillingRow
@@ -2643,7 +3393,7 @@ function LicenseManagementPanel({
   onError: (message: string) => void;
 }) {
   return (
-    <Panel title="Planos e licenças dos revendedores" icon={CreditCard}>
+    <Panel title="Planos e licenças dos revendedores" icon={CreditCard} className="admin-wide-panel">
       <div className="license-list">
         {licenses.map((license) => (
           <LicenseRow
@@ -2815,16 +3565,19 @@ function CoreAdminRetailerForm({
     razao_social: "",
     nome_fantasia: "",
     cnpj: "",
-    uf: "CE",
-    municipio: "Fortaleza",
+    inscricao_estadual: "",
+    regime_tributario: "",
+    uf: "",
+    municipio: "",
     dominio: "",
-    dominio_status: "ativo",
+    dominio_status: "pendente",
     password: ""
   });
   const [states, setStates] = useState<IbgeState[]>([]);
   const [municipalities, setMunicipalities] = useState<IbgeMunicipality[]>([]);
   const [locationError, setLocationError] = useState("");
   const [loadingLocations, setLoadingLocations] = useState(false);
+  const [formError, setFormError] = useState("");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -2847,7 +3600,10 @@ function CoreAdminRetailerForm({
   }, []);
 
   useEffect(() => {
-    if (!form.uf) return;
+    if (!form.uf) {
+      setMunicipalities([]);
+      return;
+    }
     const controller = new AbortController();
     setLoadingLocations(true);
     fetch(`https://servicodados.ibge.gov.br/api/v1/localidades/estados/${form.uf}/municipios?orderBy=nome`, { signal: controller.signal })
@@ -2859,7 +3615,7 @@ function CoreAdminRetailerForm({
         setMunicipalities(data);
         setLocationError("");
         if (!data.some((city) => city.nome === form.municipio)) {
-          setForm((current) => ({ ...current, municipio: data[0]?.nome ?? "" }));
+          setForm((current) => ({ ...current, municipio: "" }));
         }
       })
       .catch((error) => {
@@ -2871,49 +3627,116 @@ function CoreAdminRetailerForm({
   }, [form.uf]);
 
   return (
-    <CoreAdminForm title="Criar revendedor / empresa" icon={Building2} onSubmit={() => onSubmit(form).catch((error) => onError(error.message))}>
+    <CoreAdminForm title="Criar revendedor / empresa" icon={Building2} onSubmit={() => {
+      setFormError("");
+      onSubmit(form).catch((error) => {
+        const message = error instanceof Error ? error.message : "Falha ao criar empresa.";
+        setFormError(message);
+        onError(message);
+      });
+    }}>
       <input placeholder="E-mail do dono/admin" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} required />
       <input placeholder="Nome do dono/admin" value={form.nome_admin} onChange={(e) => setForm({ ...form, nome_admin: e.target.value })} />
       <input placeholder="Razão social" value={form.razao_social} onChange={(e) => setForm({ ...form, razao_social: e.target.value })} required />
       <input placeholder="Nome fantasia" value={form.nome_fantasia} onChange={(e) => setForm({ ...form, nome_fantasia: e.target.value })} required />
       <input placeholder="CNPJ" value={form.cnpj} onChange={(e) => setForm({ ...form, cnpj: e.target.value })} required />
+      <label>Inscrição estadual
+        <input placeholder="Número da IE ou ISENTO (se confirmado)" value={form.inscricao_estadual} onChange={(e) => setForm({ ...form, inscricao_estadual: e.target.value })} required />
+      </label>
+      <label>Regime tributário
+        <select value={form.regime_tributario} onChange={(e) => setForm({ ...form, regime_tributario: e.target.value })} required>
+          <option value="">Selecione o regime confirmado</option>
+          <option value="simples_nacional">Simples Nacional</option>
+          <option value="mei">MEI</option>
+          <option value="lucro_presumido">Lucro Presumido</option>
+          <option value="lucro_real">Lucro Real</option>
+        </select>
+      </label>
       <div className="inline-fields">
-        <select value={form.uf} onChange={(e) => setForm({ ...form, uf: e.target.value, municipio: "" })}>
+        <select aria-label="UF da empresa" value={form.uf} onChange={(e) => setForm({ ...form, uf: e.target.value, municipio: "" })} required>
+          <option value="">UF</option>
           {states.length ? (
             states.map((state) => (
               <option key={state.id} value={state.sigla}>
                 {state.sigla} - {state.nome}
               </option>
             ))
-          ) : (
-            <option value={form.uf}>{form.uf}</option>
-          )}
+          ) : null}
         </select>
-        <select value={form.municipio} onChange={(e) => setForm({ ...form, municipio: e.target.value })} required>
+        <select aria-label="Município da empresa" value={form.municipio} onChange={(e) => setForm({ ...form, municipio: e.target.value })} required>
+          <option value="">Município</option>
           {municipalities.length ? (
             municipalities.map((city) => (
               <option key={city.id} value={city.nome}>
                 {city.nome}
               </option>
             ))
-          ) : (
-            <option value={form.municipio}>{form.municipio || "Município"}</option>
-          )}
+          ) : null}
         </select>
       </div>
       {loadingLocations && <p className="hint">Carregando estados e municípios do IBGE...</p>}
       {locationError && <p className="form-error">{locationError}</p>}
       <input placeholder="Domínio de acesso, ex: app.empresa.com.br" value={form.dominio} onChange={(e) => setForm({ ...form, dominio: e.target.value.toLowerCase().trim() })} required />
       <select value={form.dominio_status} onChange={(e) => setForm({ ...form, dominio_status: e.target.value })}>
-        <option value="ativo">Ativo</option>
         <option value="pendente">Pendente</option>
         <option value="validando_dns">Validando DNS</option>
+        <option value="ativo">Ativo</option>
         <option value="bloqueado">Bloqueado</option>
       </select>
       <input placeholder="Senha inicial opcional" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} />
       <p className="hint">Esta conta será o dono/admin da empresa. Depois ela cria os usuários dos funcionários dentro do app.</p>
+      {formError && <p className="form-error" role="alert">{formError}</p>}
     </CoreAdminForm>
   );
+}
+
+function CoreAdminCompanyEditForm({
+  company,
+  onSubmit,
+  onError
+}: {
+  company: CoreAdminCompanyDetails;
+  onSubmit: (input: CoreAdminCompanyDetails) => Promise<void>;
+  onError: (message: string) => void;
+}) {
+  const [form, setForm] = useState(company);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState("");
+
+  return <form className="core-admin-form" onSubmit={async (event) => {
+    event.preventDefault();
+    setSaving(true);
+    setFormError("");
+    try {
+      await onSubmit(form);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Falha ao atualizar empresa.";
+      setFormError(message);
+      onError(message);
+    } finally {
+      setSaving(false);
+    }
+  }}>
+    <label>Razão social<input value={form.razao_social} onChange={(event) => setForm({ ...form, razao_social: event.target.value })} required /></label>
+    <label>Nome fantasia<input value={form.nome_fantasia} onChange={(event) => setForm({ ...form, nome_fantasia: event.target.value })} required /></label>
+    <label>CNPJ<input value={form.cnpj} readOnly title="CNPJ não pode ser alterado nesta tela" /></label>
+    <label>Inscrição estadual<input value={form.inscricao_estadual ?? ""} onChange={(event) => setForm({ ...form, inscricao_estadual: event.target.value })} placeholder="Número da IE ou ISENTO (se confirmado)" required /></label>
+    <label>Regime tributário
+      <select value={form.regime_tributario} onChange={(event) => setForm({ ...form, regime_tributario: event.target.value })} required>
+        <option value="">Selecione o regime confirmado</option>
+        <option value="simples_nacional">Simples Nacional</option>
+        <option value="mei">MEI</option>
+        <option value="lucro_presumido">Lucro Presumido</option>
+        <option value="lucro_real">Lucro Real</option>
+      </select>
+    </label>
+    <div className="inline-fields">
+      <label>UF<input value={form.uf} maxLength={2} onChange={(event) => setForm({ ...form, uf: event.target.value.toUpperCase() })} required /></label>
+      <label>Município<input value={form.municipio} onChange={(event) => setForm({ ...form, municipio: event.target.value })} required /></label>
+    </div>
+    {formError && <p className="form-error" role="alert">{formError}</p>}
+    <button className="primary-button compact" type="submit" disabled={saving}>{saving ? "Salvando..." : "Salvar alterações"}</button>
+  </form>;
 }
 
 function CoreAdminForm({
@@ -2969,6 +3792,7 @@ function PdvModule(props: {
   onFinish: (emitFiscal: boolean) => void;
   onToggleCart: () => void;
   canSell: boolean;
+  canIssue: boolean;
   compactMode: boolean;
 }) {
   const hasSearch = props.searchTerm.trim().length > 0;
@@ -3062,6 +3886,7 @@ function CartPanel(props: {
   onConsumerCpf: (value: string) => void;
   onFinish: (emitFiscal: boolean) => void;
   canSell: boolean;
+  canIssue: boolean;
 }) {
   const canFinalize = props.canSell && props.cart.length > 0;
   const paymentOptions: PaymentMethod[] = ["Dinheiro", "Pix", "Cartão de débito", "Cartão de crédito", "Outros"];
@@ -3151,7 +3976,7 @@ function CartPanel(props: {
       <button className="secondary-button full" disabled={!canFinalize} onClick={() => props.onFinish(false)}>
         Finalizar venda
       </button>
-      <button className="primary-button full" disabled={!canFinalize} onClick={() => props.onFinish(true)}>
+      <button className="primary-button full" disabled={!canFinalize || !props.canIssue} onClick={() => props.onFinish(true)}>
         Finalizar e emitir NFC-e
       </button>
     </aside>
@@ -3379,21 +4204,35 @@ function SalesHistoryModule({
   );
 }
 
-function ProductsModule({
+export function ProductsModule({
   products,
+  empresaId,
+  empresaCnpj,
+  receivedTokenConfigured,
   onCreateProduct,
+  onEditProduct,
   onImportInvoiceProducts,
-  canManage
+  canManage,
+  blockReason,
+  licenseMessage
 }: {
   products: Product[];
-  onCreateProduct: (input: Omit<ProductInput, "empresaId">) => void;
-  onImportInvoiceProducts: (items: InvoiceProductImportInput[]) => void;
+  empresaId?: string;
+  empresaCnpj?: string;
+  receivedTokenConfigured?: boolean;
+  onCreateProduct: (input: Omit<ProductInput, "empresaId">) => Promise<boolean>;
+  onEditProduct?: (product: Product) => void;
+  onImportInvoiceProducts: (items: InvoiceProductImportInput[]) => void | Promise<void>;
   canManage: boolean;
+  blockReason: "role" | "individual" | "license" | null;
+  licenseMessage: string;
 }) {
   const [isCreating, setIsCreating] = useState(false);
 
   return (
     <div className="module-grid">
+      <ProductCatalogPanel title="Produtos cadastrados" products={products}
+        canEditProduct={canManage && Boolean(onEditProduct)} onEditProduct={onEditProduct} />
       {canManage ? (
         <>
           <div className="entry-actions">
@@ -3401,7 +4240,7 @@ function ProductsModule({
               Novo produto
             </button>
           </div>
-          <ProductDocumentImportPanel products={products} onImportInvoiceProducts={onImportInvoiceProducts} />
+          <ProductDocumentImportPanel products={products} empresaId={empresaId} empresaCnpj={empresaCnpj} receivedTokenConfigured={receivedTokenConfigured} onImportInvoiceProducts={onImportInvoiceProducts} />
           {isCreating && (
             <div className="modal-backdrop" role="presentation" onMouseDown={() => setIsCreating(false)}>
               <section className="modal-card product-modal" role="dialog" aria-modal="true" aria-label="Novo produto" onMouseDown={(event) => event.stopPropagation()}>
@@ -3415,9 +4254,10 @@ function ProductsModule({
                   </button>
                 </div>
                 <ProductForm
-                  onCreateProduct={(input) => {
-                    onCreateProduct(input);
-                    setIsCreating(false);
+                  onCreateProduct={async (input) => {
+                    const created = await onCreateProduct(input);
+                    if (created) setIsCreating(false);
+                    return created;
                   }}
                   embedded
                 />
@@ -3427,7 +4267,13 @@ function ProductsModule({
         </>
       ) : (
         <Panel title="Entrada de notas" icon={Package}>
-          <p className="hint">Seu cargo permite consultar produtos, mas nao cadastrar ou alterar status.</p>
+          <p className="hint">
+            {blockReason === "license"
+              ? `Entrada de notas indisponível para esta empresa: ${licenseMessage}`
+              : blockReason === "individual"
+                ? "A permissão individual para cadastrar produtos foi restringida pelo Core Admin."
+                : "Seu cargo permite consultar produtos, mas não cadastrar ou importar notas."}
+          </p>
         </Panel>
       )}
     </div>
@@ -3490,11 +4336,19 @@ function ProductImportPanel({ onImportProducts }: { onImportProducts: (inputs: O
 
 function ProductDocumentImportPanel({
   products,
+  empresaId,
+  empresaCnpj,
+  receivedTokenConfigured,
   onImportInvoiceProducts
 }: {
   products: Product[];
-  onImportInvoiceProducts: (items: InvoiceProductImportInput[]) => void;
+  empresaId?: string;
+  empresaCnpj?: string;
+  receivedTokenConfigured?: boolean;
+  onImportInvoiceProducts: (items: InvoiceProductImportInput[]) => void | Promise<void>;
 }) {
+  const [source, setSource] = useState<"arquivo" | "focus">("arquivo");
+  const [submitting, setSubmitting] = useState(false);
   const [fileName, setFileName] = useState("");
   const [parsed, setParsed] = useState<StockXmlImport>({ items: [], errors: [] });
   const [salePrices, setSalePrices] = useState<Record<string, string>>({});
@@ -3525,8 +4379,15 @@ function ProductDocumentImportPanel({
     );
   }
 
+  function clearParsedImport() {
+    setParsed({ items: [], errors: [] });
+    setSalePrices({});
+    setFileName("");
+  }
+
   async function handleFile(file: File | undefined) {
     if (!file) return;
+    clearParsedImport();
     setFileName(file.name);
     if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
       applyParsedImport(await parseStockPdf(file));
@@ -3534,6 +4395,16 @@ function ProductDocumentImportPanel({
     }
 
     applyParsedImport(parseStockXml(await file.text()));
+  }
+
+  function handleFocusXml(xml: string, chave: string) {
+    const result = parseStockXml(xml);
+    if (result.errors.length || !result.items.length) throw new Error("O XML recebido não contém itens válidos para entrada.");
+    if (result.chaveAcesso !== chave || result.destinatarioCnpj !== empresaCnpj?.replace(/\D/g, "")) {
+      throw new Error("A chave ou o CNPJ destinatário do XML não confere com esta empresa.");
+    }
+    setFileName(`Focus: ${chave}`);
+    applyParsedImport(result);
   }
 
   const seenCodes = new Set<string>();
@@ -3563,12 +4434,20 @@ function ProductDocumentImportPanel({
   const blockedCount = candidates.length - importableItems.length;
 
   return (
-    <Panel title="Importar produtos por XML/PDF" icon={FileText}>
+    <Panel title="Entrada por nota fiscal" icon={FileText}>
       <div className="import-box">
-        <label className="file-drop">
-          <input type="file" accept=".xml,.pdf,application/xml,text/xml,application/pdf" onChange={(event) => handleFile(event.target.files?.[0])} />
-          <span>{fileName || "Selecionar XML ou PDF da NF-e"}</span>
-        </label>
+        <div className="segmented invoice-source-tabs" role="tablist" aria-label="Origem da nota">
+          <button type="button" role="tab" aria-selected={source === "arquivo"} className={source === "arquivo" ? "selected" : ""} onClick={() => { clearParsedImport(); setSource("arquivo"); }}>Arquivo XML/PDF</button>
+          <button type="button" role="tab" aria-selected={source === "focus"} className={source === "focus" ? "selected" : ""} onClick={() => { clearParsedImport(); setSource("focus"); }}>Buscar na Focus</button>
+        </div>
+        {source === "arquivo" ? (
+          <label className="file-drop">
+            <input type="file" accept=".xml,.pdf,application/xml,text/xml,application/pdf" onChange={(event) => handleFile(event.target.files?.[0])} />
+            <span>{fileName || "Selecionar XML ou PDF da NF-e"}</span>
+          </label>
+        ) : empresaId ? (
+          <FocusReceivedNotesBrowser key={empresaId} empresaId={empresaId} configured={receivedTokenConfigured} onClear={clearParsedImport} onXml={handleFocusXml} />
+        ) : <p className="hint">A busca na Focus exige uma empresa conectada.</p>}
         <p className="hint">Depois da leitura da nota, informe o valor de venda de cada item. Produto novo e criado com estoque inicial; produto ja cadastrado atualiza preco de venda e recebe entrada no estoque.</p>
         <div className="import-summary">
           <span className="badge success">{importableItems.length} pronto(s)</span>
@@ -3630,22 +4509,28 @@ function ProductDocumentImportPanel({
         <button
           className="primary-button full"
           type="button"
-          disabled={!importableItems.length || pendingPriceCount > 0}
-          onClick={() => {
-            onImportInvoiceProducts(importableItems);
-            setParsed({ items: [], errors: [] });
-            setSalePrices({});
-            setFileName("");
+          disabled={submitting || !importableItems.length || pendingPriceCount > 0}
+          onClick={async () => {
+            if (submitting) return;
+            setSubmitting(true);
+            try {
+              await onImportInvoiceProducts(importableItems);
+              clearParsedImport();
+            } finally {
+              setSubmitting(false);
+            }
           }}
         >
-          Confirmar precos e lancar entrada
+          {submitting ? "Lançando entrada..." : "Confirmar preços e lançar entrada"}
         </button>
+        {importableItems.length > 0 && <p className="hint">Confirme que esta nota ainda não foi lançada. Repetir a entrada soma o estoque novamente.</p>}
       </div>
     </Panel>
   );
 }
 
-function ProductForm({ onCreateProduct, embedded = false }: { onCreateProduct: (input: Omit<ProductInput, "empresaId">) => void; embedded?: boolean }) {
+export function ProductForm({ onCreateProduct, embedded = false }: { onCreateProduct: (input: Omit<ProductInput, "empresaId">) => Promise<boolean>; embedded?: boolean }) {
+  const [saving, setSaving] = useState(false);
   const [form, setForm] = useState({
     codigo: "",
     codigoBarras: "",
@@ -3657,12 +4542,7 @@ function ProductForm({ onCreateProduct, embedded = false }: { onCreateProduct: (
     estoqueAtual: "0",
     estoqueMinimo: "0",
     unidade: "UN",
-    ncm: "",
-    cest: "",
-    cfop: "5102",
-    origem: "0",
-    csosn: "102",
-    cst: "",
+    ...emptyFiscalFields(),
     aliquotaIcms: "",
     unidadeComercialFiscal: "UN"
   });
@@ -3670,34 +4550,48 @@ function ProductForm({ onCreateProduct, embedded = false }: { onCreateProduct: (
   const formContent = (
       <form
         className="entity-form"
-        onSubmit={(event) => {
+        onSubmit={async (event) => {
           event.preventDefault();
-          onCreateProduct({
-            codigo: form.codigo,
-            codigoBarras: form.codigoBarras,
-            descricao: form.descricao,
-            categoria: form.categoria,
-            marca: form.marca,
-            precoCusto: Number(form.precoCusto),
-            precoVenda: Number(form.precoVenda),
-            estoqueAtual: Number(form.estoqueAtual),
-            estoqueMinimo: Number(form.estoqueMinimo),
-            unidade: form.unidade,
-            ncm: form.ncm,
-            cest: form.cest,
-            cfop: form.cfop,
-            origem: form.origem,
-            csosn: form.csosn,
-            cst: form.cst,
-            aliquotaIcms: form.aliquotaIcms ? Number(form.aliquotaIcms) : undefined,
-            unidadeComercialFiscal: form.unidadeComercialFiscal
-          });
-          setForm((current) => ({ ...current, codigo: "", codigoBarras: "", descricao: "", precoVenda: "", ncm: "" }));
+          if (saving) return;
+          setSaving(true);
+          try {
+            const created = await onCreateProduct({
+              codigo: form.codigo,
+              codigoBarras: form.codigoBarras,
+              descricao: form.descricao,
+              categoria: form.categoria,
+              marca: form.marca,
+              precoCusto: Number(form.precoCusto),
+              precoVenda: Number(form.precoVenda),
+              estoqueAtual: Number(form.estoqueAtual),
+              estoqueMinimo: Number(form.estoqueMinimo),
+              unidade: form.unidade,
+              ncm: form.ncm,
+              cest: form.cest,
+              cfop: form.cfop,
+              origem: form.origem,
+              csosn: form.csosn,
+              cst: form.cst,
+              aliquotaIcms: form.aliquotaIcms ? Number(form.aliquotaIcms) : undefined,
+              unidadeComercialFiscal: form.unidadeComercialFiscal
+            });
+            if (created && !embedded) setForm((current) => ({ ...current, codigo: "", codigoBarras: "", descricao: "", precoVenda: "", ncm: "" }));
+          } finally {
+            setSaving(false);
+          }
         }}
       >
         <input required placeholder="Código interno" value={form.codigo} onChange={(e) => setForm({ ...form, codigo: e.target.value })} />
         <input placeholder="Código de barras" value={form.codigoBarras} onChange={(e) => setForm({ ...form, codigoBarras: e.target.value })} />
         <input required placeholder="Descrição" value={form.descricao} onChange={(e) => setForm({ ...form, descricao: e.target.value })} />
+        <div className="product-stock-fields">
+          <label>Saldo inicial
+            <input required type="number" min="0" step="0.001" value={form.estoqueAtual} onChange={(e) => setForm({ ...form, estoqueAtual: e.target.value })} />
+          </label>
+          <label>Estoque mínimo
+            <input required type="number" min="0" step="0.001" value={form.estoqueMinimo} onChange={(e) => setForm({ ...form, estoqueMinimo: e.target.value })} />
+          </label>
+        </div>
         <div className="inline-fields">
           <input placeholder="Categoria" value={form.categoria} onChange={(e) => setForm({ ...form, categoria: e.target.value })} />
           <input placeholder="Marca" value={form.marca} onChange={(e) => setForm({ ...form, marca: e.target.value })} />
@@ -3707,25 +4601,12 @@ function ProductForm({ onCreateProduct, embedded = false }: { onCreateProduct: (
           <input required type="number" min="0.01" step="0.01" placeholder="Venda" value={form.precoVenda} onChange={(e) => setForm({ ...form, precoVenda: e.target.value })} />
         </div>
         <div className="inline-fields">
-          <input required type="number" min="0" step="0.001" placeholder="Estoque" value={form.estoqueAtual} onChange={(e) => setForm({ ...form, estoqueAtual: e.target.value })} />
-          <input required type="number" min="0" step="0.001" placeholder="Mínimo" value={form.estoqueMinimo} onChange={(e) => setForm({ ...form, estoqueMinimo: e.target.value })} />
-        </div>
-        <div className="inline-fields">
           <input required placeholder="Unidade" value={form.unidade} onChange={(e) => setForm({ ...form, unidade: e.target.value.toUpperCase() })} />
           <input required placeholder="Unidade fiscal" value={form.unidadeComercialFiscal} onChange={(e) => setForm({ ...form, unidadeComercialFiscal: e.target.value.toUpperCase() })} />
         </div>
-        <input required placeholder="NCM" value={form.ncm} onChange={(e) => setForm({ ...form, ncm: e.target.value })} />
-        <input placeholder="CEST quando aplicável" value={form.cest} onChange={(e) => setForm({ ...form, cest: e.target.value })} />
-        <div className="inline-fields">
-          <input required placeholder="CFOP" value={form.cfop} onChange={(e) => setForm({ ...form, cfop: e.target.value })} />
-          <input required placeholder="Origem" value={form.origem} onChange={(e) => setForm({ ...form, origem: e.target.value })} />
-        </div>
-        <div className="inline-fields">
-          <input placeholder="CSOSN" value={form.csosn} onChange={(e) => setForm({ ...form, csosn: e.target.value })} />
-          <input placeholder="CST" value={form.cst} onChange={(e) => setForm({ ...form, cst: e.target.value })} />
-        </div>
+        <ProductFiscalFields value={form} onChange={(patch) => setForm((current) => ({ ...current, ...patch }))} />
         <input type="number" min="0" step="0.01" placeholder="Alíquota ICMS" value={form.aliquotaIcms} onChange={(e) => setForm({ ...form, aliquotaIcms: e.target.value })} />
-        <button className="primary-button full" type="submit">Cadastrar produto</button>
+        <button className="primary-button full" type="submit" disabled={saving}>{saving ? "Cadastrando..." : "Cadastrar produto"}</button>
       </form>
   );
 
@@ -3738,22 +4619,139 @@ function ProductForm({ onCreateProduct, embedded = false }: { onCreateProduct: (
   );
 }
 
-function StockModule({ products }: { products: Product[] }) {
+function ProductCatalogPanel({ title, products, canEditProduct, canStockEntry = false, onEditProduct, onStockEntry }: {
+  title: string;
+  products: Product[];
+  canEditProduct: boolean;
+  canStockEntry?: boolean;
+  onEditProduct?: (product: Product) => void;
+  onStockEntry?: (product: Product) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const term = query.trim().toLocaleLowerCase("pt-BR");
+  const visible = term ? products.filter((product) =>
+    [product.codigo, product.codigoBarras, product.descricao].some((value) => value.toLocaleLowerCase("pt-BR").includes(term))) : products;
+
   return (
-    <div className="module-grid">
-      <Panel title="Estoque atual" icon={Boxes}>
-        <ResponsiveTable
-          headers={["Produto", "Atual", "Mínimo", "Alerta"]}
-          rows={products.map((product) => [
-            product.descricao,
-            String(product.estoqueAtual),
-            String(product.estoqueMinimo),
-            product.estoqueAtual <= product.estoqueMinimo ? "Estoque baixo" : "Normal"
-          ])}
-        />
-      </Panel>
-    </div>
+    <Panel title={title} icon={Boxes}>
+      <div className="product-list-toolbar">
+        <input aria-label="Buscar produto" placeholder="Buscar por código, descrição ou código de barras"
+          value={query} onChange={(event) => setQuery(event.target.value)} />
+        <span>{visible.length} produto(s)</span>
+      </div>
+      <div className="table-wrap">
+        <table>
+          <thead><tr><th>Código</th><th>Produto</th><th>Venda</th><th>Atual</th><th>Mínimo</th><th>Alerta</th><th>Ações</th></tr></thead>
+          <tbody>{visible.map((product) => <tr key={product.id}>
+            <td>{product.codigo}</td><td>{product.descricao}</td><td>{formatMoney(product.precoVenda)}</td>
+            <td>{product.estoqueAtual}</td><td>{product.estoqueMinimo}</td>
+            <td>{product.estoqueAtual <= product.estoqueMinimo ? "Estoque baixo" : "Normal"}</td>
+            <td><div className="product-row-actions">
+              {canEditProduct && onEditProduct && <button type="button" className="icon-button" title="Editar produto"
+                aria-label={`Editar ${product.descricao}`} onClick={() => onEditProduct(product)}><Pencil size={16} /></button>}
+              {canStockEntry && onStockEntry && <button type="button" className="secondary-button compact"
+                onClick={() => onStockEntry(product)}>Entrada</button>}
+            </div></td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+      {!visible.length && <p className="empty-state">Nenhum produto encontrado.</p>}
+    </Panel>
   );
+}
+
+export function StockModule({ products, canEditProduct, canStockEntry, onEditProduct, onStockEntry }: {
+  products: Product[];
+  canEditProduct: boolean;
+  canStockEntry: boolean;
+  onEditProduct: (product: Product) => void;
+  onStockEntry: (product: Product) => void;
+}) {
+  return <div className="module-grid"><ProductCatalogPanel title="Estoque atual" products={products}
+    canEditProduct={canEditProduct} canStockEntry={canStockEntry}
+    onEditProduct={onEditProduct} onStockEntry={onStockEntry} /></div>;
+}
+
+export function ProductEditDialog({ product, onSave, onClose }: {
+  product: Product;
+  onSave: (input: Omit<ProductEditInput, "empresaId" | "productId">) => Promise<boolean>;
+  onClose: () => void;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [form, setForm] = useState({
+    codigo: product.codigo, codigoBarras: product.codigoBarras, descricao: product.descricao,
+    categoria: product.categoria, marca: product.marca,
+    precoCusto: String(product.precoCusto), precoVenda: String(product.precoVenda),
+    estoqueMinimo: String(product.estoqueMinimo), unidade: product.unidade
+  });
+  return <div className="modal-backdrop" role="presentation" onMouseDown={() => { if (!saving) onClose(); }}>
+    <section className="modal-card product-modal" role="dialog" aria-modal="true" aria-label="Editar produto"
+      onMouseDown={(event) => event.stopPropagation()}>
+      <div className="modal-header"><h2>Editar produto</h2>
+        <button type="button" className="icon-button" aria-label="Fechar" disabled={saving} onClick={onClose}><X size={18} /></button>
+      </div>
+      <form className="entity-form" onSubmit={async (event) => {
+        event.preventDefault();
+        if (saving) return;
+        setSaving(true);
+        try {
+          await onSave({
+            codigo: form.codigo.trim(), codigoBarras: form.codigoBarras.trim(), descricao: form.descricao.trim(),
+            categoria: form.categoria.trim(), marca: form.marca.trim(),
+            precoCusto: Number(form.precoCusto), precoVenda: Number(form.precoVenda),
+            estoqueMinimo: Number(form.estoqueMinimo), unidade: form.unidade.trim().toUpperCase()
+          });
+        } finally { setSaving(false); }
+      }}>
+        <label>Código interno<input required value={form.codigo} onChange={(event) => setForm({ ...form, codigo: event.target.value })} /></label>
+        <label>Código de barras<input value={form.codigoBarras} onChange={(event) => setForm({ ...form, codigoBarras: event.target.value })} /></label>
+        <label>Descrição<input required value={form.descricao} onChange={(event) => setForm({ ...form, descricao: event.target.value })} /></label>
+        <div className="product-stock-fields">
+          <label>Categoria<input value={form.categoria} onChange={(event) => setForm({ ...form, categoria: event.target.value })} /></label>
+          <label>Marca<input value={form.marca} onChange={(event) => setForm({ ...form, marca: event.target.value })} /></label>
+          <label>Custo<input required type="number" min="0" step="0.01" value={form.precoCusto} onChange={(event) => setForm({ ...form, precoCusto: event.target.value })} /></label>
+          <label>Venda<input required type="number" min="0.01" step="0.01" value={form.precoVenda} onChange={(event) => setForm({ ...form, precoVenda: event.target.value })} /></label>
+          <label>Estoque mínimo<input required type="number" min="0" step="0.001" value={form.estoqueMinimo} onChange={(event) => setForm({ ...form, estoqueMinimo: event.target.value })} /></label>
+          <label>Unidade<input required value={form.unidade} onChange={(event) => setForm({ ...form, unidade: event.target.value.toUpperCase() })} /></label>
+        </div>
+        <p className="hint">Saldo atual: {product.estoqueAtual}</p>
+        <div className="modal-actions"><button type="button" className="secondary-button" disabled={saving} onClick={onClose}>Cancelar</button>
+          <button type="submit" className="primary-button" disabled={saving}><Save size={16} />{saving ? "Salvando..." : "Salvar"}</button></div>
+      </form>
+    </section>
+  </div>;
+}
+
+export function StockEntryDialog({ product, onSave, onClose }: {
+  product: Product;
+  onSave: (input: { produtoId: string; tipo: string; quantidade: number; observacao?: string }) => Promise<boolean>;
+  onClose: () => void;
+}) {
+  const [quantity, setQuantity] = useState("");
+  const [reason, setReason] = useState("");
+  const [saving, setSaving] = useState(false);
+  return <div className="modal-backdrop" role="presentation" onMouseDown={() => { if (!saving) onClose(); }}>
+    <section className="modal-card product-modal" role="dialog" aria-modal="true" aria-label="Entrada de estoque"
+      onMouseDown={(event) => event.stopPropagation()}>
+      <div className="modal-header"><div><h2>Entrada de estoque</h2><span>{product.descricao}</span></div>
+        <button type="button" className="icon-button" aria-label="Fechar" disabled={saving} onClick={onClose}><X size={18} /></button></div>
+      <form className="entity-form" onSubmit={async (event) => {
+        event.preventDefault();
+        if (saving || !Number.isFinite(Number(quantity)) || Number(quantity) <= 0) return;
+        setSaving(true);
+        try { await onSave({ produtoId: product.id, tipo: "ENTRADA_MANUAL", quantidade: Number(quantity), observacao: reason.trim() }); }
+        finally { setSaving(false); }
+      }}>
+        <p className="hint">Saldo atual: {product.estoqueAtual}</p>
+        <label>Quantidade recebida<input required autoFocus type="number" min="0.001" step="0.001"
+          value={quantity} onChange={(event) => setQuantity(event.target.value)} /></label>
+        <label>Origem da entrada<textarea required value={reason} onChange={(event) => setReason(event.target.value)}
+          placeholder="Ex.: contagem física ou compra recebida" /></label>
+        <div className="modal-actions"><button type="button" className="secondary-button" disabled={saving} onClick={onClose}>Cancelar</button>
+          <button type="submit" className="primary-button" disabled={saving}>{saving ? "Registrando..." : "Registrar entrada"}</button></div>
+      </form>
+    </section>
+  </div>;
 }
 
 function StockXmlImportPanel({
@@ -3978,28 +4976,44 @@ function CustomersModule({
 function FiscalDocumentsModule({
   documents,
   onAction,
-  onFiles
+  onFiles,
+  onRetry,
+  canIssue,
+  canCancel
 }: {
   documents: FiscalDocument[];
-  onAction: (action: "reenviar-nfce" | "consultar-nfce" | "cancelar-nfce", document: FiscalDocument) => void;
+  onAction: (action: "consultar-nfce" | "cancelar-nfce", document: FiscalDocument) => Promise<void>;
   onFiles: (document: FiscalDocument) => void;
+  onRetry: (saleId: string) => void;
+  canIssue: boolean;
+  canCancel: boolean;
 }) {
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("");
+  const [busyId, setBusyId] = useState("");
+  const filtered = documents.filter((document) => (!status || document.status === status) &&
+    [document.venda, document.cliente, document.cpf ?? "", document.numero ?? "", document.chave ?? ""].some((value) => String(value).toLowerCase().includes(query.trim().toLowerCase())));
   return (
     <Panel title="Histórico fiscal NFC-e modelo 65" icon={ReceiptText}>
-      <FilterBar filters={["Data", "Cliente", "Pagamento", "Status fiscal"]} />
+      <div className="fiscal-history-filters">
+        <label>Buscar nota<input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Venda, número, cliente, CPF ou chave" /></label>
+        <label>Status<select value={status} onChange={(event) => setStatus(event.target.value)}><option value="">Todos</option>{Object.keys(statusTone).map((value) => <option key={value} value={value}>{value}</option>)}</select></label>
+      </div>
       <div className="document-list">
-        {documents.map((document) => (
+        {filtered.map((document) => (
           <article className="document-card" key={document.id}>
             <div>
               <span className="eyebrow">{document.venda} | {document.data}</span>
               <h3>{document.cliente}</h3>
               <p>{document.cpf ?? "CPF não informado"} | {formatMoney(document.total)} | {document.formaPagamento}</p>
+              {document.numero && <p>NFC-e nº {document.numero} · Série {document.serie ?? "-"}</p>}
+              {document.protocolo && <p className="mono">Protocolo {document.protocolo}</p>}
               {document.chave && <p className="mono">Chave {document.chave}</p>}
               {document.motivo && <p className="rejection">{document.motivo}</p>}
             </div>
             <div className="document-actions">
               <span className={`badge ${statusTone[document.status]}`}>{document.status}</span>
-              <button className="secondary-button compact" onClick={() => onAction("consultar-nfce", document)}>
+              <button className="secondary-button compact" disabled={Boolean(busyId)} onClick={async () => { setBusyId(document.id); try { await onAction("consultar-nfce", document); } finally { setBusyId(""); } }}>
                 <RefreshCcw size={15} />
                 Consultar
               </button>
@@ -4010,19 +5024,20 @@ function FiscalDocumentsModule({
               {(document.hasXml || document.hasDanfe) && (
                 <span className="badge info">{document.hasDanfe ? "DANFE" : "XML"}</span>
               )}
-              {(document.status === "REJEITADA" || document.status === "NAO_EMITIDA") && (
-                <button className="primary-button compact" onClick={() => onAction("reenviar-nfce", document)}>
-                  Reenviar
+              {canIssue && (document.status === "REJEITADA" || document.status === "NAO_EMITIDA") && (
+                <button className="primary-button compact" disabled={Boolean(busyId)} onClick={() => onRetry(document.venda)}>
+                  Revisar e emitir
                 </button>
               )}
-              {document.status === "AUTORIZADA" && (
-                <button className="danger-button compact" onClick={() => onAction("cancelar-nfce", document)}>
+              {canCancel && document.status === "AUTORIZADA" && (
+                <button className="danger-button compact" disabled={Boolean(busyId)} onClick={async () => { setBusyId(document.id); try { await onAction("cancelar-nfce", document); } finally { setBusyId(""); } }}>
                   Cancelar
                 </button>
               )}
             </div>
           </article>
         ))}
+        {!filtered.length && <p className="empty-state">Nenhuma NFC-e encontrada.</p>}
       </div>
     </Panel>
   );
@@ -4192,10 +5207,12 @@ function ReportsExportModule({ documents, products, sales }: { documents: Fiscal
   );
 }
 
-function FiscalSettingsModule({
+export function FiscalSettingsModule({
   settings,
   apiStatus,
   onSave,
+  onSaveToken,
+  onSaveReceivedToken,
   canManage
 }: {
   settings: FiscalSettings | null;
@@ -4204,19 +5221,19 @@ function FiscalSettingsModule({
     ambiente: "homologacao" | "producao";
     serieNfce: string;
     proximoNumeroNfce: number;
-    cscId?: string;
-    cscToken?: string;
-    certificadoPath?: string;
   }) => void;
+  onSaveToken: (token: string) => Promise<boolean>;
+  onSaveReceivedToken: (token: string) => Promise<boolean>;
   canManage: boolean;
 }) {
+  const [focusToken, setFocusToken] = useState("");
+  const [savingToken, setSavingToken] = useState(false);
+  const [receivedToken, setReceivedToken] = useState("");
+  const [savingReceivedToken, setSavingReceivedToken] = useState(false);
   const [form, setForm] = useState({
     ambiente: settings?.ambiente ?? "homologacao",
     serieNfce: settings?.serieNfce ?? "1",
-    proximoNumeroNfce: String(settings?.proximoNumeroNfce ?? 1),
-    cscId: "",
-    cscToken: "",
-    certificadoPath: ""
+    proximoNumeroNfce: String(settings?.proximoNumeroNfce ?? 1)
   });
 
   useEffect(() => {
@@ -4229,8 +5246,14 @@ function FiscalSettingsModule({
   }, [settings]);
 
   return (
-    <div className="two-column">
-      <Panel title="Configuração fiscal da empresa" icon={ShieldCheck}>
+    <div className="fiscal-setup">
+      <div className="fiscal-setup-summary" aria-label="Etapas da configuração fiscal">
+        <div><strong>Série e numeração</strong><span>{settings ? "Cadastradas" : "Pendentes"}</span></div>
+        <div><strong>Conexão Focus</strong><span>{apiStatus?.apiKeyConfigured ? "Token da empresa salvo" : "Token da empresa pendente"}</span></div>
+        <div><strong>Certificado e CSC</strong><span>Conferir no painel da Focus</span></div>
+      </div>
+      <div className="two-column fiscal-setup-columns">
+      <Panel title="Emissor NFC-e" icon={ShieldCheck}>
         <form
           className="settings-grid"
           onSubmit={(event) => {
@@ -4239,16 +5262,12 @@ function FiscalSettingsModule({
             onSave({
               ambiente: form.ambiente as "homologacao" | "producao",
               serieNfce: form.serieNfce,
-              proximoNumeroNfce: Number(form.proximoNumeroNfce),
-              cscId: form.cscId,
-              cscToken: form.cscToken,
-              certificadoPath: form.certificadoPath
+              proximoNumeroNfce: Number(form.proximoNumeroNfce)
             });
-            setForm((current) => ({ ...current, cscToken: "" }));
           }}
         >
           <label>
-            Ambiente fiscal
+            Ambiente de emissão
             <select
               value={form.ambiente}
               onChange={(event) =>
@@ -4256,50 +5275,80 @@ function FiscalSettingsModule({
               }
             >
               <option value="homologacao">Homologação</option>
-              <option value="producao">Produção</option>
+              <option value="producao" disabled>Produção (bloqueada)</option>
             </select>
           </label>
           <label>
-            Série NFC-e
-            <input value={form.serieNfce} onChange={(event) => setForm({ ...form, serieNfce: event.target.value })} />
+            Série da NFC-e
+            <input required disabled={!canManage} value={form.serieNfce} onChange={(event) => setForm({ ...form, serieNfce: event.target.value })} />
           </label>
           <label>
-            Próximo número NFC-e
-            <input type="number" min={1} value={form.proximoNumeroNfce} onChange={(event) => setForm({ ...form, proximoNumeroNfce: event.target.value })} />
+            Próximo número da NFC-e
+            <input required disabled={!canManage} type="number" min={1} value={form.proximoNumeroNfce} onChange={(event) => setForm({ ...form, proximoNumeroNfce: event.target.value })} />
           </label>
-          <label>
-            ID do CSC
-            <input value={form.cscId} onChange={(event) => setForm({ ...form, cscId: event.target.value })} placeholder="Ex: 000001" />
-          </label>
-          <label>
-            CSC/token NFC-e
-            <input type="password" value={form.cscToken} onChange={(event) => setForm({ ...form, cscToken: event.target.value })} placeholder={settings?.cscConfigurado ? "Já configurado. Preencha só para trocar." : "Armazenado somente no backend"} />
-          </label>
-          <label>
-            Certificado digital A1
-            <input value={form.certificadoPath} onChange={(event) => setForm({ ...form, certificadoPath: event.target.value })} placeholder={settings?.certificadoConfigurado ? "Já configurado. Preencha só para trocar." : "Caminho seguro no Storage/backend"} />
-          </label>
-          <button className="primary-button full" type="submit" disabled={!canManage}>Salvar configuração fiscal</button>
+          <p className="fiscal-setup-note">Confirme a série e o próximo número antes de emitir. Uma numeração já usada em outro sistema não deve ser reiniciada aqui.</p>
+          <button className="primary-button full" type="submit" disabled={!canManage}>Salvar emissor</button>
         </form>
-        {!canManage && <p className="hint">Seu cargo permite consultar a configuracao fiscal, mas nao alterar dados sensiveis.</p>}
-        <p className="hint">O frontend nunca exibe CSC/token completo, senha de certificado ou service_role.</p>
+        {!canManage && <p className="hint">Seu acesso permite consultar, mas não alterar esta configuração.</p>}
       </Panel>
-      <Panel title="Indicadores de segurança fiscal" icon={KeyRound}>
-        <div className="status-list">
-          <StatusLine label="Configuração fiscal" status={settings ? "Criada" : "Incompleta"} tone={settings ? "success" : "warning"} />
-          <StatusLine label="Certificado A1" status={settings?.certificadoConfigurado ? "Configurado" : "Não enviado"} tone={settings?.certificadoConfigurado ? "success" : "danger"} />
-          <StatusLine label="CSC/token" status={settings?.cscConfigurado ? "Configurado e mascarado" : "Ausente"} tone={settings?.cscConfigurado ? "success" : "warning"} />
-          <StatusLine label="Ambiente" status={settings?.ambiente === "producao" ? "Produção" : "Homologação"} tone={settings?.ambiente === "producao" ? "danger" : "warning"} />
-          <StatusLine label="Edge Functions" status="Obrigatórias para NFC-e" tone="success" />
-          <StatusLine label="API fiscal externa" status={apiStatus?.configured ? "Configurada" : "Secrets pendentes"} tone={apiStatus?.configured ? "success" : "danger"} />
-          <StatusLine label="Provider fiscal" status={apiStatus?.provider ?? "-"} tone={apiStatus?.configured ? "info" : "muted"} />
-          <StatusLine label="Host da API" status={apiStatus?.baseUrlHost ?? "-"} tone={apiStatus?.baseUrlConfigured ? "info" : "warning"} />
-          <StatusLine label="Chave da API" status={apiStatus?.apiKeyConfigured ? "Configurada e oculta" : "Ausente"} tone={apiStatus?.apiKeyConfigured ? "success" : "danger"} />
-          <StatusLine label="Health check" status={apiStatus?.healthCheckConfigured ? (apiStatus.healthCheckOk ? `OK ${apiStatus.healthCheckStatus ?? ""}` : "Falhou/sem resposta") : "Nao configurado"} tone={apiStatus?.healthCheckConfigured ? (apiStatus.healthCheckOk ? "success" : "warning") : "muted"} />
-          <StatusLine label="Última atualização" status={settings?.updatedAt ?? "-"} tone="muted" />
+      <Panel title="Integração Focus NFe" icon={KeyRound}>
+        <div className="status-list fiscal-setup-status">
+          <StatusLine label="Token de homologação" status={apiStatus?.apiKeyConfigured ? "Salvo e oculto" : "Pendente"} tone={apiStatus?.apiKeyConfigured ? "success" : "warning"} />
+          <StatusLine label="NF-e recebidas" status={apiStatus?.receivedTokenConfigured ? "Token de produção salvo" : "Token de produção pendente"} tone={apiStatus?.receivedTokenConfigured ? "success" : "warning"} />
+          <StatusLine label="Conexão da API" status={apiStatus?.configured ? "Configurada" : "Pendente"} tone={apiStatus?.configured ? "success" : "warning"} />
         </div>
-        <p className="hint">Secrets esperadas: FISCAL_API_URL, FISCAL_API_KEY, FISCAL_PROVIDER_NAME e endpoints opcionais por operacao.</p>
+        <form className="settings-grid fiscal-token-form" onSubmit={async (event) => {
+          event.preventDefault();
+          if (!canManage || !focusToken || savingToken) return;
+          setSavingToken(true);
+          try {
+            if (await onSaveToken(focusToken)) setFocusToken("");
+          } finally {
+            setSavingToken(false);
+          }
+        }}>
+          <label>
+            Token da empresa na Focus (homologação)
+            <input type="password" autoComplete="new-password" value={focusToken}
+              onChange={(event) => setFocusToken(event.target.value)}
+              placeholder={apiStatus?.apiKeyConfigured ? "Configurado. Preencha apenas para substituir." : "Token da empresa no painel Focus"}
+              disabled={!canManage || savingToken} />
+          </label>
+          <button className="secondary-button full" type="submit" disabled={!canManage || !focusToken || savingToken}>
+            {savingToken ? "Salvando..." : "Salvar token de homologação"}
+          </button>
+        </form>
+        <form className="settings-grid fiscal-token-form" onSubmit={async (event) => {
+          event.preventDefault();
+          if (!canManage || !receivedToken || savingReceivedToken) return;
+          setSavingReceivedToken(true);
+          try {
+            if (await onSaveReceivedToken(receivedToken)) setReceivedToken("");
+          } finally {
+            setSavingReceivedToken(false);
+          }
+        }}>
+          <label>
+            Token Focus de produção para NF-e recebidas
+            <input type="password" autoComplete="new-password" value={receivedToken}
+              onChange={(event) => setReceivedToken(event.target.value)}
+              placeholder={apiStatus?.receivedTokenConfigured ? "Configurado. Preencha apenas para substituir." : "Token de produção da empresa na Focus"}
+              disabled={!canManage || savingReceivedToken} />
+          </label>
+          <button className="secondary-button full" type="submit" disabled={!canManage || !receivedToken || savingReceivedToken}>
+            {savingReceivedToken ? "Salvando..." : "Salvar token de recebimento"}
+          </button>
+        </form>
+        <p className="fiscal-setup-note">Este token consulta notas recebidas. A emissão de NFC-e em produção continua bloqueada.</p>
+        <p className="fiscal-setup-note">O token da Focus é diferente do CSC da SEFAZ. Certificado A1 e CSC/ID são configurados no painel da Focus. O token é guardado criptografado e não será exibido novamente.</p>
+        <details className="fiscal-setup-technical"><summary>Detalhes técnicos da conexão</summary><div className="status-list">
+          <StatusLine label="Cofre do token" status={apiStatus?.vaultReady ? "Pronto" : "Pendente"} tone={apiStatus?.vaultReady ? "success" : "warning"} />
+          <StatusLine label="Provedor" status={apiStatus?.provider ?? "-"} tone="info" />
+          <StatusLine label="Host da API" status={apiStatus?.baseUrlHost ?? "-"} tone={apiStatus?.baseUrlConfigured ? "info" : "warning"} />
+          <StatusLine label="Configuração atualizada em" status={settings?.updatedAt ?? "-"} tone="muted" />
+        </div></details>
       </Panel>
+      </div>
     </div>
   );
 }
@@ -4528,11 +5577,15 @@ function UsersModule({
 function ProductionGeneralSettingsModule({
   settings,
   onSave,
-  canManage
+  canManage,
+  printSettings,
+  onUpdatePrintSettings
 }: {
   settings: GeneralSettings | null;
   onSave: (input: Omit<GeneralSettings, "empresaId">) => void;
   canManage: boolean;
+  printSettings: ReceiptPrintSettings;
+  onUpdatePrintSettings: (settings: ReceiptPrintSettings) => void;
 }) {
   const defaults: Omit<GeneralSettings, "empresaId"> = {
     permitirEstoqueNegativo: false,
@@ -4546,6 +5599,19 @@ function ProductionGeneralSettingsModule({
     observacao: ""
   };
   const [form, setForm] = useState<Omit<GeneralSettings, "empresaId">>(defaults);
+  const [desktopPrinters, setDesktopPrinters] = useState<DesktopPrinter[]>([]);
+  const [printerError, setPrinterError] = useState("");
+
+  useEffect(() => {
+    if (!window.coreflowDesktop) return;
+    let active = true;
+    void window.coreflowDesktop.listPrinters().then((printers) => {
+      if (active) setDesktopPrinters(printers);
+    }).catch((error) => {
+      if (active) setPrinterError(error instanceof Error ? error.message : "Impressoras indisponiveis.");
+    });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     if (!settings) {
@@ -4575,13 +5641,6 @@ function ProductionGeneralSettingsModule({
               checked={form.permitirEstoqueNegativo}
               disabled={!canManage}
               onChange={(checked) => setForm({ ...form, permitirEstoqueNegativo: checked })}
-            />
-            <ToggleRow
-              label="Impressão automática da NFC-e"
-              description="Usado depois da autorização fiscal pela API externa."
-              checked={form.impressaoAutomaticaNfce}
-              disabled={!canManage}
-              onChange={(checked) => setForm({ ...form, impressaoAutomaticaNfce: checked })}
             />
             <ToggleRow
               label="Reimpressão de DANFE auditada"
@@ -4657,15 +5716,58 @@ function ProductionGeneralSettingsModule({
         </form>
       </Panel>
 
-      <Panel title="Estado de produção" icon={ShieldCheck}>
-        <div className="status-list">
-          <StatusLine label="Estoque negativo" status={form.permitirEstoqueNegativo ? "Permitido" : "Bloqueado"} tone={form.permitirEstoqueNegativo ? "warning" : "success"} />
-          <StatusLine label="Baixa de estoque" status={form.baixaEstoqueAoFinalizar ? "Na finalização da venda" : "Manual"} tone={form.baixaEstoqueAoFinalizar ? "success" : "warning"} />
-          <StatusLine label="Cancelamento" status={form.cancelamentoEstornaEstoque ? "Estorna estoque" : "Sem estorno automático"} tone="info" />
-          <StatusLine label="NFC-e" status="Fiscal real via Edge Function" tone="success" />
-          <StatusLine label="Última atualização" status={form.updatedAt ?? "Ainda não salva"} tone="info" />
-        </div>
-      </Panel>
+      <div className="settings-side">
+        <Panel title="Impressora deste caixa" icon={Printer}>
+          <div className="entity-form">
+            <ToggleRow
+              label="Imprimir comprovante após venda"
+              description="Neste computador"
+              checked={printSettings.automatico}
+              disabled={false}
+              onChange={(automatico) => onUpdatePrintSettings({ ...printSettings, automatico })}
+            />
+            <label>
+              Largura da bobina
+              <select
+                value={printSettings.larguraPapel}
+                onChange={(event) => onUpdatePrintSettings({ ...printSettings, larguraPapel: Number(event.target.value) as 58 | 80 })}
+              >
+                <option value={80}>80 mm</option>
+                <option value={58}>58 mm</option>
+              </select>
+            </label>
+            {window.coreflowDesktop && (
+              <label>
+                Impressora
+                <select
+                  value={printSettings.impressora || (desktopPrinters.find((printer) => printer.name.toLowerCase() === "mp-5100 th")?.name ?? "")}
+                  onChange={(event) => onUpdatePrintSettings({ ...printSettings, impressora: event.target.value })}
+                >
+                  <option value="">Selecione</option>
+                  {desktopPrinters.map((printer) => <option key={printer.name} value={printer.name}>{printer.name}</option>)}
+                </select>
+              </label>
+            )}
+            <div className="status-list">
+              <StatusLine
+                label="Impressora"
+                status={printerError || (window.coreflowDesktop ? (desktopPrinters.length ? "Disponível" : "Nenhuma encontrada") : "Padrão do sistema")}
+                tone={printerError ? "warning" : "info"}
+              />
+            </div>
+          </div>
+        </Panel>
+
+        <Panel title="Estado de produção" icon={ShieldCheck}>
+          <div className="status-list">
+            <StatusLine label="Estoque negativo" status={form.permitirEstoqueNegativo ? "Permitido" : "Bloqueado"} tone={form.permitirEstoqueNegativo ? "warning" : "success"} />
+            <StatusLine label="Baixa de estoque" status={form.baixaEstoqueAoFinalizar ? "Na finalização da venda" : "Manual"} tone={form.baixaEstoqueAoFinalizar ? "success" : "warning"} />
+            <StatusLine label="Cancelamento" status={form.cancelamentoEstornaEstoque ? "Estorna estoque" : "Sem estorno automático"} tone="info" />
+            <StatusLine label="NFC-e" status="Fiscal real via Edge Function" tone="success" />
+            <StatusLine label="Última atualização" status={form.updatedAt ?? "Ainda não salva"} tone="info" />
+          </div>
+        </Panel>
+      </div>
     </div>
   );
 }
@@ -4736,15 +5838,17 @@ function Panel({
   title,
   icon: Icon,
   action,
+  className,
   children
 }: {
   title: string;
   icon: LucideIcon;
   action?: ReactNode;
+  className?: string;
   children: ReactNode;
 }) {
   return (
-    <section className="panel">
+    <section className={`panel${className ? ` ${className}` : ""}`}>
       <header>
         <div>
           <Icon size={19} />

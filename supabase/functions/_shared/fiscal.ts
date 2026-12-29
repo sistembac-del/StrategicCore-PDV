@@ -1,5 +1,5 @@
 export interface FiscalApiResult {
-  status: "AUTORIZADA" | "REJEITADA" | "CONTINGENCIA";
+  status: "AUTORIZADA" | "REJEITADA" | "CONTINGENCIA" | "ENVIANDO" | "CANCELADA";
   numero?: string;
   serie?: string;
   chave_acesso?: string;
@@ -26,6 +26,7 @@ export interface FiscalProviderStatus {
   health_check_configured: boolean;
   health_check_ok?: boolean;
   health_check_status?: number;
+  vault_ready: boolean;
 }
 
 interface FiscalProviderConfig {
@@ -73,7 +74,8 @@ export async function getFiscalProviderStatus(): Promise<FiscalProviderStatus> {
     auth_header: config.authHeader,
     endpoints: config.endpoints,
     timeout_ms: config.timeoutMs,
-    health_check_configured: Boolean(config.healthPath)
+    health_check_configured: Boolean(config.healthPath),
+    vault_ready: Boolean(Deno.env.get("FISCAL_ENCRYPTION_KEY"))
   };
 
   if (config.fiscalApiUrl && config.healthPath) {
@@ -172,10 +174,12 @@ function safeHost(url?: string) {
 function normalizeFiscalApiResult(data: any): FiscalApiResult {
   const source = data?.data ?? data?.result ?? data;
   const rawStatus = String(source.status ?? source.status_fiscal ?? source.situacao ?? "").toUpperCase();
-  const status = ["AUTORIZADA", "REJEITADA", "CONTINGENCIA"].includes(rawStatus) ? rawStatus : "REJEITADA";
+  if (!["AUTORIZADA", "REJEITADA", "CONTINGENCIA", "ENVIANDO", "CANCELADA"].includes(rawStatus)) {
+    throw new Error("Retorno fiscal sem status reconhecido. Consulte a nota antes de tentar novamente.");
+  }
 
   return {
-    status: status as FiscalApiResult["status"],
+    status: rawStatus as FiscalApiResult["status"],
     numero: source.numero ?? source.numero_nfce ?? source.nNF,
     serie: source.serie ?? source.serie_nfce,
     chave_acesso: source.chave_acesso ?? source.chave ?? source.chaveNFe,

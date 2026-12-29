@@ -70,18 +70,47 @@ export async function assertCompanyRole(
   serviceClient: ReturnType<typeof createServiceClient>,
   userId: string,
   empresaId: string,
-  allowedRoles: UserRole[]
+  allowedRoles: UserRole[],
+  action?: string
 ) {
   const { data, error } = await serviceClient
     .from("usuarios_empresas")
-    .select("perfil, ativo")
+    .select("perfil, ativo, permissoes_negadas, empresas!inner(ativo)")
     .eq("user_id", userId)
     .eq("empresa_id", empresaId)
     .eq("ativo", true)
+    .eq("empresas.ativo", true)
     .maybeSingle();
 
   if (error) throw error;
   if (!data || !allowedRoles.includes(data.perfil as UserRole)) {
     throw new Error("Usuário sem permissão para esta empresa.");
+  }
+  if (action && (data.permissoes_negadas ?? []).includes(action)) {
+    throw new Error("Permissão individual para esta ação bloqueada.");
+  }
+  return data.perfil as UserRole;
+}
+
+export async function getCompanyDeniedActions(
+  serviceClient: ReturnType<typeof createServiceClient>, userId: string, empresaId: string
+): Promise<string[]> {
+  const { data, error } = await serviceClient.from("usuarios_empresas")
+    .select("permissoes_negadas")
+    .eq("user_id", userId).eq("empresa_id", empresaId).eq("ativo", true).single();
+  if (error || !data) throw new Error("Não foi possível verificar as permissões do administrador.");
+  return data.permissoes_negadas ?? [];
+}
+
+export async function assertSaleAccess(
+  service: ReturnType<typeof createServiceClient>, userId: string, empresaId: string,
+  vendaId: string, allowedRoles: UserRole[], action?: string
+) {
+  const role = await assertCompanyRole(service, userId, empresaId, allowedRoles, action);
+  const { data, error } = await service.from("vendas").select("usuario_id")
+    .eq("id", vendaId).eq("empresa_id", empresaId).maybeSingle();
+  if (error) throw error;
+  if (!data || (role === "operador" && data.usuario_id !== userId)) {
+    throw new Error("Usuario sem permissao para esta venda.");
   }
 }

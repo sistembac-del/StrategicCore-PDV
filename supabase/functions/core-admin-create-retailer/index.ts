@@ -14,11 +14,24 @@ Deno.serve(async (request) => {
     const razaoSocial = String(body.razao_social ?? "").trim();
     const nomeFantasia = String(body.nome_fantasia ?? "").trim();
     const cnpj = String(body.cnpj ?? "").replace(/\D/g, "");
+    const inscricaoEstadual = String(body.inscricao_estadual ?? "").trim().toUpperCase();
+    const regimeTributario = String(body.regime_tributario ?? "").trim();
+    const uf = String(body.uf ?? "").trim().toUpperCase();
+    const municipio = String(body.municipio ?? "").trim();
     const dominio = String(body.dominio ?? "").trim().toLowerCase();
-    const dominioStatus = String(body.dominio_status ?? "ativo").trim() || "ativo";
+    const dominioStatus = String(body.dominio_status ?? "pendente").trim() || "pendente";
 
-    if (!email || !razaoSocial || !nomeFantasia || !cnpj || !dominio) {
-      return jsonResponse({ error: "E-mail, razão social, nome fantasia e CNPJ são obrigatórios." }, 400);
+    if (!email || !razaoSocial || !nomeFantasia || !dominio || !municipio || !/^[A-Z]{2}$/.test(uf) || !/^\d{14}$/.test(cnpj)) {
+      return jsonResponse({ error: "Informe e-mail, razão social, nome fantasia, CNPJ com 14 dígitos, UF, município e domínio." }, 400);
+    }
+    if (!/^\d{2,14}$/.test(inscricaoEstadual) && inscricaoEstadual !== "ISENTO") {
+      return jsonResponse({ error: "Informe a inscrição estadual ou ISENTO, somente se confirmado para a empresa." }, 400);
+    }
+    if (!["simples_nacional", "lucro_presumido", "lucro_real", "mei"].includes(regimeTributario)) {
+      return jsonResponse({ error: "Selecione o regime tributário confirmado para a empresa." }, 400);
+    }
+    if (!["ativo", "pendente", "validando_dns", "bloqueado"].includes(dominioStatus)) {
+      return jsonResponse({ error: "Situação do domínio inválida." }, 400);
     }
 
     const { data: userData, error: userError } = await service.auth.admin.createUser({
@@ -37,10 +50,10 @@ Deno.serve(async (request) => {
         razao_social: razaoSocial,
         nome_fantasia: nomeFantasia,
         cnpj,
-        inscricao_estadual: body.inscricao_estadual ?? "ISENTO",
-        regime_tributario: body.regime_tributario ?? "simples_nacional",
-        uf: body.uf ?? "CE",
-        municipio: body.municipio ?? "Fortaleza",
+        inscricao_estadual: inscricaoEstadual,
+        regime_tributario: regimeTributario,
+        uf,
+        municipio,
         endereco: body.endereco ?? {},
         ativo: true
       })

@@ -1,6 +1,6 @@
 import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { emitNfceForSale } from "../_shared/emit-nfce.ts";
-import { assertCompanyRole, createServiceClient, getAuthenticatedUser } from "../_shared/supabase.ts";
+import { assertSaleAccess, createServiceClient, getAuthenticatedUser } from "../_shared/supabase.ts";
 
 Deno.serve(async (request) => {
   const options = handleOptions(request);
@@ -22,7 +22,7 @@ Deno.serve(async (request) => {
     if (vendaError) throw vendaError;
     if (!venda) return jsonResponse({ error: "Venda não encontrada." }, 404);
 
-    await assertCompanyRole(service, user.id, venda.empresa_id, ["admin", "gerente", "operador"]);
+    await assertSaleAccess(service, user.id, venda.empresa_id, venda_id, ["admin", "gerente", "operador"], "nfce");
 
     if (!["REJEITADA", "NAO_EMITIDA"].includes(venda.status_fiscal)) {
       return jsonResponse({ error: "Reenvio permitido apenas para NFC-e rejeitada ou não emitida." }, 422);

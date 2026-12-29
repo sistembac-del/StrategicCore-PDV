@@ -1,5 +1,5 @@
 import { handleOptions, jsonResponse } from "../_shared/cors.ts";
-import { assertCompanyRole, createServiceClient, getAuthenticatedUser } from "../_shared/supabase.ts";
+import { assertSaleAccess, createServiceClient, getAuthenticatedUser } from "../_shared/supabase.ts";
 
 const BUCKET = "documentos-fiscais";
 const EXPIRES_IN_SECONDS = 300;
@@ -24,7 +24,14 @@ Deno.serve(async (request) => {
     if (documentError) throw documentError;
     if (!document) return jsonResponse({ error: "Documento fiscal nao encontrado." }, 404);
 
-    await assertCompanyRole(service, user.id, document.empresa_id, ["admin", "gerente", "operador", "visualizador"]);
+    await assertSaleAccess(service, user.id, document.empresa_id, document.venda_id, ["admin", "gerente", "operador", "visualizador"]);
+
+    const prefix = `${document.empresa_id}/vendas/${document.venda_id}/`;
+    for (const path of [document.xml_path, document.danfe_path]) {
+      if (path && (!path.startsWith(prefix) || path.split("/").includes(".."))) {
+        throw new Error("Arquivo fora do diretorio da venda.");
+      }
+    }
 
     const [xmlResult, danfeResult] = await Promise.all([
       createSignedUrl(service, document.xml_path),

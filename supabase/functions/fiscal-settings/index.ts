@@ -17,33 +17,29 @@ Deno.serve(async (request) => {
     const empresaId = body.empresa_id;
     if (!empresaId) return jsonResponse({ error: "empresa_id é obrigatório." }, 400);
 
-    await assertCompanyRole(service, user.id, empresaId, ["admin"]);
+    await assertCompanyRole(service, user.id, empresaId, ["admin"], "fiscal");
 
+    if (body.ambiente === "producao") return jsonResponse({ error: "Produção ainda não está liberada para emissão." }, 422);
+    if (body.csc_id !== undefined || body.csc_token !== undefined || body.csc_configurado !== undefined) {
+      return jsonResponse({ error: "Cadastre o CSC e seu ID no painel protegido da Focus NFe." }, 400);
+    }
     const patch: Record<string, unknown> = {
       empresa_id: empresaId,
-      ambiente: body.ambiente ?? "homologacao",
+      ambiente: "homologacao",
       serie_nfce: String(body.serie_nfce ?? "1"),
       proximo_numero_nfce: Number(body.proximo_numero_nfce ?? 1),
       ativo: true
     };
 
-    if (body.csc_id) patch.csc_id = String(body.csc_id);
-    if (body.csc_token) {
-      patch.csc_token = String(body.csc_token);
-      patch.csc_configurado = true;
+    if (body.certificado_path !== undefined || body.certificado_configurado !== undefined) {
+      return jsonResponse({ error: "Certificado deve ser enviado pelo formulario protegido." }, 400);
     }
-    if (body.certificado_path) {
-      patch.certificado_path = String(body.certificado_path);
-      patch.certificado_configurado = true;
-    }
-    if (body.certificado_configurado === false) patch.certificado_configurado = false;
-    if (body.csc_configurado === false) patch.csc_configurado = false;
 
     const { data, error } = await service
       .from("configuracoes_fiscais")
       .upsert(patch, { onConflict: "empresa_id" })
       .select(
-        "id, empresa_id, ambiente, serie_nfce, proximo_numero_nfce, certificado_configurado, csc_configurado, ativo, updated_at"
+        "id, empresa_id, ambiente, serie_nfce, proximo_numero_nfce, certificado_configurado, certificado_enviado, csc_configurado, ativo, updated_at"
       )
       .single();
 

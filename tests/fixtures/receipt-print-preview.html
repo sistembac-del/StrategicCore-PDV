@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="../../src/styles/coreflow.css" />
+    <title>CoreFlow - impressão do comprovante</title>
+  </head>
+  <body>
+    <div id="root" style="min-height: 2500px;">Conteúdo do PDV que não deve aparecer no papel.</div>
+    <div class="modal-backdrop receipt-modal-backdrop receipt-paper-80">
+      <section class="modal-card receipt-modal">
+        <div class="modal-header no-print"><h2>Comprovante para impressão</h2></div>
+        <div class="receipt-print-area">
+          <div class="receipt-header">
+            <strong>EMPRESA DE TESTE</strong>
+            <span>CNPJ 00.000.000/0001-00</span>
+            <span>Rua Exemplo, 405 - Centro</span>
+          </div>
+          <div class="receipt-divider"></div>
+          <strong class="receipt-document-title">Comprovante de venda</strong>
+          <div class="receipt-meta">
+            <span>Venda: TESTE001</span>
+            <span>Data: 28/12/2026, 18:27</span>
+            <span>Cliente: Consumidor não identificado</span>
+            <span>Status: Comprovante não fiscal</span>
+          </div>
+          <div class="receipt-divider"></div>
+          <div class="receipt-list-head"><span>Item / descrição</span><span>Valor</span></div>
+          <div class="receipt-items">
+            <div class="receipt-item">
+              <div class="receipt-item-name"><span>001 138508</span><strong>ÓCULOS DE SOL, DEGRADÊ MARROM</strong></div>
+              <div class="receipt-item-values"><span>1 UN x R$ 199,98</span><b>R$ 199,98</b></div>
+            </div>
+          </div>
+          <div class="receipt-divider"></div>
+          <div class="receipt-totals">
+            <span>Subtotal dos produtos <strong>R$ 199,98</strong></span>
+            <span>Total de descontos <strong>R$ 0,00</strong></span>
+            <span class="receipt-grand-total">Valor total <strong>R$ 199,98</strong></span>
+          </div>
+          <div class="receipt-divider"></div>
+          <div class="receipt-payment"><span>Pagamento: Pix</span><strong>R$ 199,98</strong></div>
+          <div class="receipt-divider"></div>
+          <p class="receipt-warning">Comprovante não fiscal. Não substitui a NFC-e autorizada pela SEFAZ.</p>
+          <p class="receipt-footer">CoreFlow PDV</p>
+        </div>
+        <div class="modal-actions no-print"><button onclick="window.print()">Pré-visualizar impressão</button></div>
+      </section>
+    </div>
+  </body>
+</html>

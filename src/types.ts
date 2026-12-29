@@ -44,6 +44,14 @@ export interface Product {
   csosn?: string;
   cst?: string;
   aliquotaIcms?: number;
+  unidadeComercialFiscal?: string;
+  pisSituacaoTributaria?: string;
+  cofinsSituacaoTributaria?: string;
+  pisAliquotaPorcentual?: number;
+  cofinsAliquotaPorcentual?: number;
+  fiscalSaidaObservacao?: string;
+  perfilFiscalSaidaId?: string;
+  updatedAt?: string;
   ativo: boolean;
 }
 
