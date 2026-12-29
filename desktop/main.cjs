@@ -2,6 +2,8 @@ const path = require("node:path");
 const { app, BrowserWindow, ipcMain, shell } = require("electron");
 const { APP_ORIGIN, isTrustedAppUrl, selectPrinter } = require("./printing.cjs");
 const { buildReceiptDocument, getReceiptPageSize } = require("./receipt-document.cjs");
+const { formatRawReceipt } = require("./raw-receipt.cjs");
+const { sendRawPrint } = require("./raw-printer.cjs");
 
 const APP_URL = `${APP_ORIGIN}/`;
 let mainWindow;
@@ -47,9 +49,33 @@ async function printReceipt(contents, printerName) {
     if (!receipt) throw new Error('Abra o comprovante antes de imprimir.');
     return {
       markup: receipt.outerHTML,
-      paperWidth: receipt.closest('.receipt-paper-58') ? 58 : 80
+      paperWidth: receipt.closest('.receipt-paper-58') ? 58 : 80,
+      header: Array.from(receipt.querySelectorAll('.receipt-header > *'), (element) => element.textContent.trim()),
+      title: receipt.querySelector('.receipt-document-title')?.textContent?.trim() || '',
+      meta: Array.from(receipt.querySelectorAll('.receipt-meta > *'), (element) => element.textContent.trim()),
+      items: Array.from(receipt.querySelectorAll('.receipt-item'), (item) => ({
+        code: item.querySelector('.receipt-item-name span')?.textContent?.trim() || '',
+        name: item.querySelector('.receipt-item-name strong')?.textContent?.trim() || '',
+        quantity: item.querySelector('.receipt-item-values span')?.textContent?.trim() || '',
+        total: item.querySelector('.receipt-item-values b')?.textContent?.trim() || '',
+        discount: item.querySelector('.receipt-item-discount span:last-child')?.textContent?.trim() || ''
+      })),
+      totals: Array.from(receipt.querySelectorAll('.receipt-totals > span'), (element) => ({
+        label: element.childNodes[0]?.textContent?.trim() || '',
+        value: element.querySelector('strong')?.textContent?.trim() || ''
+      })),
+      payment: {
+        label: receipt.querySelector('.receipt-payment span')?.textContent?.trim() || '',
+        value: receipt.querySelector('.receipt-payment strong')?.textContent?.trim() || ''
+      },
+      warning: receipt.querySelector('.receipt-warning')?.textContent?.trim() || '',
+      footer: receipt.querySelector('.receipt-footer')?.textContent?.trim() || ''
     };
   })()`);
+  if (/MP[- ]?5100/i.test(printerName)) {
+    await sendRawPrint(printerName, formatRawReceipt(snapshot));
+    return;
+  }
   const html = buildReceiptDocument(snapshot.markup, snapshot.paperWidth);
   const printWindow = new BrowserWindow({
     show: false,

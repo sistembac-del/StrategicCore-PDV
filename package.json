@@ -1,6 +1,6 @@
 {
   "name": "coreflow-pdv",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "CoreFlow PDV desktop para Windows",
   "author": "Strategic Core Systems",
   "private": true,
@@ -13,7 +13,7 @@
     "test": "vitest run",
     "test:desktop": "node --test desktop/*.node.cjs",
     "desktop": "electron .",
-    "desktop:dist": "electron-builder --win nsis"
+    "desktop:dist": "electron-builder --win nsis && node scripts/cleanup-old-installers.cjs"
   },
   "build": {
     "appId": "systems.strategiccore.coreflow",
